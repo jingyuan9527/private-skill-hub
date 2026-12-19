@@ -2,7 +2,6 @@ package importers
 
 import (
 	"archive/zip"
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -130,45 +129,80 @@ func ScanZIP(archivePath string, limits Limits) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	snapshot.ID = randomID()
+	snapshot.ID, err = randomID()
+	if err != nil {
+		return Snapshot{}, err
+	}
 	return snapshot, nil
 }
 
 func ScanDirectory(root string, limits Limits) (Snapshot, error) {
-	absolute, err := filepath.Abs(root)
+	return ScanDirectoryWithin(root, ".", limits)
+}
+
+// ScanDirectoryWithin confines both path resolution and file reads to baseRoot.
+func ScanDirectoryWithin(baseRoot, requested string, limits Limits) (Snapshot, error) {
+	absolute, err := filepath.Abs(baseRoot)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("resolve import directory: %w", err)
 	}
 	if limits.MaxFiles <= 0 || limits.MaxFileBytes <= 0 || limits.MaxTotalBytes <= 0 {
 		return Snapshot{}, fmt.Errorf("%w: invalid limits", ErrUnsafePackage)
 	}
+	requested = strings.TrimSpace(filepath.ToSlash(requested))
+	if requested == "" {
+		requested = "."
+	}
+	if path.IsAbs(requested) || path.Clean(requested) != requested || requested == ".." || strings.HasPrefix(requested, "../") {
+		return Snapshot{}, fmt.Errorf("%w: invalid import directory %q", ErrUnsafePackage, requested)
+	}
+	base, err := os.OpenRoot(absolute)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("open import root: %w", err)
+	}
+	defer base.Close()
+
 	files := make([]File, 0)
 	var total int64
-	err = filepath.WalkDir(absolute, func(current string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	var walk func(string) error
+	walk = func(relative string) error {
+		info, err := base.Lstat(relative)
+		if err != nil {
+			return fmt.Errorf("inspect import path %q: %w", relative, err)
 		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: symlink %q", ErrUnsafePackage, current)
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q", ErrUnsafePackage, relative)
 		}
-		if entry.IsDir() {
+		if info.IsDir() {
+			directory, err := base.Open(relative)
+			if err != nil {
+				return fmt.Errorf("open import directory %q: %w", relative, err)
+			}
+			entries, readErr := directory.ReadDir(-1)
+			closeErr := directory.Close()
+			if readErr != nil {
+				return fmt.Errorf("read import directory %q: %w", relative, readErr)
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			for _, entry := range entries {
+				child := entry.Name()
+				if relative != "." {
+					child = relative + "/" + child
+				}
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: non-regular file %q", ErrUnsafePackage, current)
+			return fmt.Errorf("%w: non-regular file %q", ErrUnsafePackage, relative)
 		}
-		relative, err := filepath.Rel(absolute, current)
+		clean, err := cleanMemberPath(relative)
 		if err != nil {
 			return err
-		}
-		relative = filepath.ToSlash(relative)
-		clean, err := cleanMemberPath(relative)
-		if err != nil || clean == "" {
-			return fmt.Errorf("%w: invalid path %q", ErrUnsafePackage, current)
 		}
 		if info.Size() > limits.MaxFileBytes {
 			return fmt.Errorf("%w: file %q exceeds %d bytes", ErrTooLarge, clean, limits.MaxFileBytes)
@@ -176,9 +210,17 @@ func ScanDirectory(root string, limits Limits) (Snapshot, error) {
 		if len(files) >= limits.MaxFiles {
 			return fmt.Errorf("%w: more than %d files", ErrTooLarge, limits.MaxFiles)
 		}
-		data, err := os.ReadFile(current)
+		file, err := base.Open(relative)
 		if err != nil {
-			return err
+			return fmt.Errorf("open import file %q: %w", relative, err)
+		}
+		data, readErr := readBounded(file, limits.MaxFileBytes)
+		closeErr := file.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 		total += int64(len(data))
 		if total > limits.MaxTotalBytes || int64(len(data)) > limits.MaxFileBytes {
@@ -186,7 +228,8 @@ func ScanDirectory(root string, limits Limits) (Snapshot, error) {
 		}
 		files = append(files, File{Path: clean, Data: data, Mode: info.Mode().Perm()})
 		return nil
-	})
+	}
+	err = walk(requested)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -197,7 +240,10 @@ func ScanDirectory(root string, limits Limits) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	snapshot.ID = randomID()
+	snapshot.ID, err = randomID()
+	if err != nil {
+		return Snapshot{}, err
+	}
 	return snapshot, nil
 }
 
@@ -216,6 +262,23 @@ func candidatesFromFiles(files []File) (Snapshot, error) {
 	if len(roots) == 0 {
 		return Snapshot{}, fmt.Errorf("%w: no SKILL.md candidate found", ErrUnsafePackage)
 	}
+	orderedRoots := make([]string, 0, len(roots))
+	for root := range roots {
+		orderedRoots = append(orderedRoots, root)
+	}
+	for _, root := range orderedRoots {
+		for _, other := range orderedRoots {
+			if root == other || root == "" {
+				continue
+			}
+			if other == "" || strings.HasPrefix(root, other+"/") || strings.HasPrefix(other, root+"/") {
+				return Snapshot{}, fmt.Errorf("%w: overlapping nested candidates %q and %q", ErrUnsafePackage, root, other)
+			}
+		}
+		if root == "" && otherNestedCandidate(orderedRoots, root) {
+			return Snapshot{}, fmt.Errorf("%w: root and nested SKILL.md candidates overlap", ErrUnsafePackage)
+		}
+	}
 	candidates := make([]Candidate, 0, len(roots))
 	for root := range roots {
 		candidate := Candidate{Root: root, Files: make([]File, 0)}
@@ -225,9 +288,6 @@ func candidatesFromFiles(files []File) (Snapshot, error) {
 		}
 		for _, file := range files {
 			if root != "" && !strings.HasPrefix(file.Path, prefix) {
-				continue
-			}
-			if root == "" && strings.Contains(file.Path, "/") && strings.HasSuffix(path.Dir(file.Path), "SKILL.md") {
 				continue
 			}
 			copy := file
@@ -308,12 +368,21 @@ func readBounded(reader io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func randomID() string {
+func randomID() (string, error) {
 	value := make([]byte, 16)
 	if _, err := rand.Read(value); err != nil {
-		return hex.EncodeToString(bytes.Repeat([]byte{0}, 16))
+		return "", fmt.Errorf("generate import snapshot ID: %w", err)
 	}
-	return hex.EncodeToString(value)
+	return hex.EncodeToString(value), nil
+}
+
+func otherNestedCandidate(roots []string, root string) bool {
+	for _, other := range roots {
+		if other != root {
+			return true
+		}
+	}
+	return false
 }
 
 func Digest(files []File) string {

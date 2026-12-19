@@ -447,3 +447,41 @@ func TestConfiguredLocalDirectoryImportScansAndImports(t *testing.T) {
 		t.Fatalf("import local directory status = %d, want 303", created.StatusCode)
 	}
 }
+
+func TestNestedCandidatesAreRejectedAsAmbiguous(t *testing.T) {
+	app := launchApplication(t, testAccessPassword, t.TempDir()+"/data")
+	client, csrf := loginClient(t, app)
+	archive := makeZip(t, []zipMember{
+		{name: "pack/SKILL.md", content: []byte("# Outer\n"), mode: 0o644},
+		{name: "pack/child/SKILL.md", content: []byte("# Inner\n"), mode: 0o644},
+		{name: "pack/child/private.txt", content: []byte("child only"), mode: 0o644},
+	})
+	response := uploadZIP(t, client, app.baseURL, csrf, archive, "nested.zip")
+	body, _ := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if response.StatusCode == http.StatusOK {
+		t.Fatalf("ambiguous nested candidates were accepted: %s", body)
+	}
+}
+
+func TestConfiguredLocalDirectoryCannotReadOutsideRootViaSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "SKILL.md"), []byte("# Outside\n"), 0o644); err != nil {
+		t.Fatalf("create outside file: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Skipf("symlink unavailable on this platform: %v", err)
+	}
+	app := launchApplicationWithEnvironment(t, []string{"SKILLS_LOCAL_HTTP=1", "SKILLS_IMPORT_ROOT=" + root})
+	client, csrf := loginClient(t, app)
+	response, err := client.PostForm(app.baseURL+"/skills/import/scan", url.Values{"_csrf": {csrf}, "directory": {"escape"}})
+	if err != nil {
+		t.Fatalf("POST directory scan: %v", err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if response.StatusCode == http.StatusOK && strings.Contains(string(body), "Outside") {
+		t.Fatalf("directory scan followed a symlink outside import root: %s", body)
+	}
+}

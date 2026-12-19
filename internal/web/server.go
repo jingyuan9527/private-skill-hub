@@ -552,14 +552,8 @@ func (s *Server) scanImport(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "导入目录名无效", http.StatusBadRequest)
 			return
 		}
-		root := filepath.Clean(s.config.ImportRoot)
-		target := filepath.Clean(filepath.Join(root, requested))
-		relative, relErr := filepath.Rel(root, target)
-		if relErr != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			http.Error(w, "导入目录名无效", http.StatusBadRequest)
-			return
-		}
-		snapshot, err = importers.ScanDirectory(target, limits)
+		requested = strings.ReplaceAll(requested, "\\", "/")
+		snapshot, err = importers.ScanDirectoryWithin(s.config.ImportRoot, requested, limits)
 		kind = "directory"
 	} else {
 		http.Error(w, "请上传 ZIP 或配置本地导入目录", http.StatusBadRequest)
