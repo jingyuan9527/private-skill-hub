@@ -312,6 +312,12 @@ func candidatesFromFiles(files []File) (Snapshot, error) {
 	return Snapshot{Candidates: candidates, Files: files}, nil
 }
 
+// CandidatesFromFiles applies the same candidate and package validation to
+// files fetched from a trusted source adapter.
+func CandidatesFromFiles(files []File) (Snapshot, error) {
+	return candidatesFromFiles(files)
+}
+
 func candidateName(root string, markdown []byte) string {
 	name := path.Base(root)
 	if name == "." || name == "/" || name == "" {

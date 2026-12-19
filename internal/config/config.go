@@ -28,6 +28,7 @@ type Config struct {
 	SessionLifetime time.Duration
 	ImportRoot      string
 	ImportLimits    ImportLimits
+	GitHubAPIBase   string
 }
 
 type ImportLimits struct {
@@ -44,6 +45,7 @@ func Load() (Config, error) {
 		LocalHTTP:       os.Getenv("SKILLS_LOCAL_HTTP") == "1",
 		SessionLifetime: defaultSessionTTL,
 		ImportLimits:    ImportLimits{MaxFileBytes: 10 << 20, MaxTotalBytes: 50 << 20, MaxFiles: 1000},
+		GitHubAPIBase:   strings.TrimSpace(os.Getenv("SKILLS_GITHUB_API_BASE")),
 	}
 
 	if cfg.AccessPassword == "" {
