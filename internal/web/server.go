@@ -1,6 +1,8 @@
 package web
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -53,6 +55,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /logout", s.requireCSRF(s.logout))
 	s.mux.HandleFunc("GET /api/repository", s.requireSession(s.repository))
 	s.mux.HandleFunc("PATCH /api/repository", s.requireCSRF(s.updateRepository))
+	s.mux.HandleFunc("GET /skills/new", s.requirePageSession(s.newSkillPage))
+	s.mux.HandleFunc("POST /skills", s.requireCSRF(s.createSkill))
+	s.mux.HandleFunc("GET /skills/{id}", s.requirePageSession(s.skillDetail))
+	s.mux.HandleFunc("GET /skills/{id}/download", s.requireSession(s.downloadSkill))
 	s.mux.HandleFunc("GET /", s.home)
 }
 
@@ -110,9 +116,14 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, s.sessionCookie(raw, expires))
+	skills, err := s.store.ListSkills(r.Context())
+	if err != nil {
+		http.Error(w, "无法读取 Skill 列表", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, managementDocument(csrfToken))
+	_, _ = io.WriteString(w, managementDocument(csrfToken, skills))
 }
 
 func (s *Server) clientKey(r *http.Request) string {
@@ -171,7 +182,12 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session, _ := s.authenticated(r)
-	_, _ = io.WriteString(w, managementDocument(session.csrfToken))
+	skills, err := s.store.ListSkills(r.Context())
+	if err != nil {
+		http.Error(w, "无法读取 Skill 列表", http.StatusInternalServerError)
+		return
+	}
+	_, _ = io.WriteString(w, managementDocument(session.csrfToken, skills))
 }
 
 func (s *Server) repository(w http.ResponseWriter, r *http.Request) {
@@ -211,12 +227,98 @@ func (s *Server) updateRepository(w http.ResponseWriter, r *http.Request) {
 	s.repository(w, r)
 }
 
+func (s *Server) newSkillPage(w http.ResponseWriter, r *http.Request) {
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, newSkillDocument(session.csrfToken))
+}
+
+func (s *Server) createSkill(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "无法读取 Skill 内容", http.StatusBadRequest)
+		return
+	}
+	input := store.NewSkill{
+		Name:     strings.TrimSpace(r.PostForm.Get("name")),
+		Summary:  strings.TrimSpace(r.PostForm.Get("summary")),
+		Category: strings.TrimSpace(r.PostForm.Get("category")),
+		Markdown: strings.ReplaceAll(r.PostForm.Get("description"), "\r\n", "\n"),
+	}
+	if input.Name == "" || input.Summary == "" || len([]rune(input.Name)) > 120 || len([]rune(input.Summary)) > 500 || !store.ValidCategory(input.Category) || strings.TrimSpace(input.Markdown) == "" {
+		http.Error(w, "请填写名称、简介、主分类和 SKILL.md", http.StatusBadRequest)
+		return
+	}
+	skill, err := s.store.CreateSkill(r.Context(), input)
+	if err != nil {
+		http.Error(w, "无法保存 Skill", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/skills/"+skill.ID, http.StatusSeeOther)
+}
+
+func (s *Server) skillDetail(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, skillDetailDocument(session.csrfToken, detail))
+}
+
+func (s *Server) downloadSkill(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	_, files, err := s.store.SkillFiles(r.Context(), detail.ID)
+	if err != nil {
+		http.Error(w, "无法读取 Skill 文件", http.StatusInternalServerError)
+		return
+	}
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	directory := "skill-" + detail.ID
+	for path, content := range files {
+		entry, err := writer.Create(directory + "/" + path)
+		if err != nil {
+			http.Error(w, "无法生成下载包", http.StatusInternalServerError)
+			return
+		}
+		if _, err := entry.Write(content); err != nil {
+			http.Error(w, "无法生成下载包", http.StatusInternalServerError)
+			return
+		}
+	}
+	if err := writer.Close(); err != nil {
+		http.Error(w, "无法生成下载包", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="skill.zip"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(archive.Bytes())
+}
+
 func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.authenticated(r); !ok {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "authentication required"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) requirePageSession(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.authenticated(r); !ok {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
 		next(w, r)
@@ -232,7 +334,7 @@ func (s *Server) requireCSRF(next http.HandlerFunc) http.HandlerFunc {
 		}
 		provided := r.Header.Get("X-CSRF-Token")
 		if provided == "" && strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
-			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
 			if err := r.ParseForm(); err != nil {
 				http.Error(w, "无法读取请求", http.StatusBadRequest)
 				return
@@ -386,12 +488,118 @@ func (s *sessionStore) removeExpiredLocked() {
 	}
 }
 
-func managementDocument(csrfToken string) string {
+func managementDocument(csrfToken string, skills []store.Skill) string {
+	var list strings.Builder
+	for _, skill := range skills {
+		list.WriteString(`<li><a href="/skills/` + skill.ID + `">` + escapeHTML(skill.Name) + `</a> — ` + escapeHTML(skill.Category) + `</li>`)
+	}
 	return `<!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="csrf-token" content="` + csrfToken + `">
 <title>私人 Skill 仓库</title>
 <h1>私人 Skill 仓库</h1>
+<nav><a href="/skills/new">新增 Skill</a></nav>
+<ul>` + list.String() + `</ul>
 </html>`
+}
+
+func newSkillDocument(csrfToken string) string {
+	var options strings.Builder
+	for _, category := range []string{"开发与工程", "内容与设计", "数据与分析", "文档与办公", "自动化与集成", "研究、学习与写作", "其他"} {
+		options.WriteString(`<option value="` + escapeHTML(category) + `">` + escapeHTML(category) + `</option>`)
+	}
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>新增 Skill — 私人 Skill 仓库</title>
+<h1>新增 Skill</h1>
+<form method="post" action="/skills">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+<label>名称 <input name="name" required maxlength="120"></label>
+<label>简介 <textarea name="summary" required maxlength="500"></textarea></label>
+<label>主分类 <select name="category" required><option value="">请选择主分类</option>` + options.String() + `</select></label>
+<label>SKILL.md <textarea name="description" required></textarea></label>
+<button type="submit">保存第一版</button>
+</form>
+</html>`
+}
+
+func skillDetailDocument(csrfToken string, detail store.SkillDetail) string {
+	source := detail.Source
+	if source == "web" {
+		source = "网页创建"
+	}
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>` + escapeHTML(detail.Name) + ` — 私人 Skill 仓库</title>
+<p><a href="/">返回列表</a></p>
+<h1>` + escapeHTML(detail.Name) + `</h1>
+<p>` + escapeHTML(detail.Summary) + `</p>
+<dl><dt>主分类</dt><dd>` + escapeHTML(detail.Category) + `</dd><dt>当前版本</dt><dd>v` + fmt.Sprint(detail.Version) + `</dd><dt>创建方式</dt><dd>` + escapeHTML(source) + `</dd></dl>
+<a href="/skills/` + escapeHTML(detail.ID) + `/download">下载 ZIP</a>
+<article>` + renderSafeMarkdown(detail.SkillMarkdown) + `</article>
+</html>`
+}
+
+func escapeHTML(value string) string {
+	replacer := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&#39;")
+	return replacer.Replace(value)
+}
+
+func renderSafeMarkdown(markdown string) string {
+	lines := strings.Split(markdown, "\n")
+	var out strings.Builder
+	inCode := false
+	for _, line := range lines {
+		if strings.HasPrefix(line, "```") {
+			if inCode {
+				out.WriteString("</code></pre>\n")
+				inCode = false
+			} else {
+				out.WriteString("<pre><code>")
+				inCode = true
+			}
+			continue
+		}
+		if inCode {
+			out.WriteString(escapeHTML(line))
+			out.WriteByte('\n')
+			continue
+		}
+		if strings.HasPrefix(line, "# ") {
+			out.WriteString("<h2>" + inlineSafeMarkdown(strings.TrimPrefix(line, "# ")) + "</h2>\n")
+		} else if strings.HasPrefix(line, "## ") {
+			out.WriteString("<h3>" + inlineSafeMarkdown(strings.TrimPrefix(line, "## ")) + "</h3>\n")
+		} else if line != "" {
+			out.WriteString("<p>" + inlineSafeMarkdown(line) + "</p>\n")
+		}
+	}
+	if inCode {
+		out.WriteString("</code></pre>\n")
+	}
+	return out.String()
+}
+
+func inlineSafeMarkdown(line string) string {
+	escaped := escapeHTML(line)
+	parts := strings.Split(escaped, "**")
+	var out strings.Builder
+	for i, part := range parts {
+		if i > 0 {
+			if i%2 == 1 {
+				out.WriteString("<strong>")
+			} else {
+				out.WriteString("</strong>")
+			}
+		}
+		out.WriteString(part)
+	}
+	if len(parts)%2 == 0 {
+		out.WriteString("</strong>")
+	}
+	return out.String()
 }

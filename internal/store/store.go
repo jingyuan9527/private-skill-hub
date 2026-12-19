@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -94,6 +95,29 @@ var migrations = []string{
 		client_key TEXT PRIMARY KEY,
 		failures INTEGER NOT NULL CHECK (failures >= 0),
 		blocked_until TEXT NOT NULL
+	);`,
+	`CREATE TABLE skills (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		summary TEXT NOT NULL,
+		category TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	);`,
+	`CREATE TABLE skill_versions (
+		skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+		number INTEGER NOT NULL CHECK (number > 0),
+		created_at TEXT NOT NULL,
+		source TEXT NOT NULL,
+		content_digest TEXT NOT NULL,
+		PRIMARY KEY (skill_id, number)
+	);`,
+	`CREATE TABLE skill_files (
+		skill_id TEXT NOT NULL,
+		version_number INTEGER NOT NULL,
+		path TEXT NOT NULL,
+		content BLOB NOT NULL,
+		PRIMARY KEY (skill_id, version_number, path),
+		FOREIGN KEY (skill_id, version_number) REFERENCES skill_versions(skill_id, number) ON DELETE CASCADE
 	);`,
 }
 
@@ -203,6 +227,149 @@ func (s *Store) SetDisplayName(ctx context.Context, displayName string) error {
 type LoginThrottle struct {
 	Failures     int
 	BlockedUntil time.Time
+}
+
+type Skill struct {
+	ID        string
+	Name      string
+	Summary   string
+	Category  string
+	CreatedAt string
+	Version   int
+	Source    string
+}
+
+type SkillDetail struct {
+	Skill
+	SkillMarkdown string
+}
+
+type NewSkill struct {
+	Name     string
+	Summary  string
+	Category string
+	Markdown string
+}
+
+var allowedCategories = map[string]struct{}{
+	"开发与工程":    {},
+	"内容与设计":    {},
+	"数据与分析":    {},
+	"文档与办公":    {},
+	"自动化与集成":   {},
+	"研究、学习与写作": {},
+	"其他":       {},
+}
+
+func ValidCategory(category string) bool {
+	_, ok := allowedCategories[category]
+	return ok
+}
+
+func (s *Store) CreateSkill(ctx context.Context, input NewSkill) (Skill, error) {
+	id, err := randomID()
+	if err != nil {
+		return Skill{}, err
+	}
+	digest := sha256Hex([]byte(input.Markdown))
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Skill{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO skills(id, name, summary, category, created_at) VALUES (?, ?, ?, ?, ?)`,
+		id, input.Name, input.Summary, input.Category, now,
+	); err != nil {
+		return Skill{}, fmt.Errorf("create skill: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO skill_versions(skill_id, number, created_at, source, content_digest) VALUES (?, 1, ?, ?, ?)`,
+		id, now, "web", digest,
+	); err != nil {
+		return Skill{}, fmt.Errorf("create first version: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO skill_files(skill_id, version_number, path, content) VALUES (?, 1, 'SKILL.md', ?)`,
+		id, []byte(input.Markdown),
+	); err != nil {
+		return Skill{}, fmt.Errorf("save first version file: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Skill{}, fmt.Errorf("commit skill: %w", err)
+	}
+	return Skill{ID: id, Name: input.Name, Summary: input.Summary, Category: input.Category, CreatedAt: now, Version: 1, Source: "web"}, nil
+}
+
+func (s *Store) ListSkills(ctx context.Context) ([]Skill, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, v.source
+		FROM skills k JOIN skill_versions v ON v.skill_id = k.id
+		WHERE v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)
+		ORDER BY k.created_at, k.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var skills []Skill
+	for rows.Next() {
+		var skill Skill
+		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CreatedAt, &skill.Version, &skill.Source); err != nil {
+			return nil, err
+		}
+		skills = append(skills, skill)
+	}
+	return skills, rows.Err()
+}
+
+func (s *Store) GetSkill(ctx context.Context, id string) (SkillDetail, error) {
+	var detail SkillDetail
+	err := s.db.QueryRowContext(ctx, `
+		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, v.source, f.content
+		FROM skills k
+		JOIN skill_versions v ON v.skill_id = k.id
+		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number AND f.path = 'SKILL.md'
+		WHERE k.id = ? AND v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)`, id,
+	).Scan(&detail.ID, &detail.Name, &detail.Summary, &detail.Category, &detail.CreatedAt, &detail.Version, &detail.Source, &detail.SkillMarkdown)
+	if err != nil {
+		return SkillDetail{}, err
+	}
+	return detail, nil
+}
+
+func (s *Store) SkillFiles(ctx context.Context, id string) (int, map[string][]byte, error) {
+	var version int
+	err := s.db.QueryRowContext(ctx, `SELECT MAX(number) FROM skill_versions WHERE skill_id = ?`, id).Scan(&version)
+	if err != nil {
+		return 0, nil, err
+	}
+	if version == 0 {
+		return 0, nil, sql.ErrNoRows
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT path, content FROM skill_files WHERE skill_id = ? AND version_number = ? ORDER BY path`,
+		id, version,
+	)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	files := make(map[string][]byte)
+	for rows.Next() {
+		var path string
+		var content []byte
+		if err := rows.Scan(&path, &content); err != nil {
+			return 0, nil, err
+		}
+		files[path] = content
+	}
+	return version, files, rows.Err()
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 func (s *Store) LoginThrottle(ctx context.Context, clientKey string) (LoginThrottle, error) {
