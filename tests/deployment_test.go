@@ -68,6 +68,40 @@ func TestBinaryCanProbeItsOwnHealthEndpoint(t *testing.T) {
 	}
 }
 
+func TestBinaryCanProbeItsOwnHealthEndpointInProductionMode(t *testing.T) {
+	app := buildVersionedApplication(t, "production-probe-test")
+	address := unusedAddress(t)
+	cmd := exec.Command(app)
+	cmd.Dir = t.TempDir()
+	cmd.Env = environmentWithout(os.Environ(), "SKILLS_ACCESS_PASSWORD", "SKILLS_ACCESS_PASSWORD_FILE", "SKILLS_PUBLIC_BASE_URL", "SKILLS_TRUSTED_PROXIES", "SKILLS_LOCAL_HTTP")
+	cmd.Env = append(cmd.Env,
+		"SKILLS_LISTEN_ADDR="+address,
+		"SKILLS_DATA_DIR="+filepath.Join(t.TempDir(), "data"),
+		"SKILLS_ACCESS_PASSWORD="+testAccessPassword,
+		"SKILLS_PUBLIC_BASE_URL=https://skills.example.test",
+		"SKILLS_TRUSTED_PROXIES=10.0.0.10",
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start application: %v", err)
+	}
+	running := &runningApplication{baseURL: "http://" + address, address: address, command: cmd}
+	t.Cleanup(running.stop)
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		probe := exec.Command(app, "-healthcheck")
+		probe.Env = environmentWithout(os.Environ(), "SKILLS_ACCESS_PASSWORD", "SKILLS_ACCESS_PASSWORD_FILE", "SKILLS_PUBLIC_BASE_URL", "SKILLS_TRUSTED_PROXIES", "SKILLS_LOCAL_HTTP")
+		probe.Env = append(probe.Env, "SKILLS_LISTEN_ADDR="+address)
+		output, _ := probe.CombinedOutput()
+		if probe.ProcessState != nil && probe.ProcessState.ExitCode() == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("production-mode healthcheck did not reach the loopback health endpoint: %s", output)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestLoopbackHealthProbeWorksWhenOnlyTheReverseProxyIsTrusted(t *testing.T) {
 	_ = buildVersionedApplication(t, "production-health-test")
 	running := launchApplicationWithEnvironment(t, []string{

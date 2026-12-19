@@ -15,7 +15,7 @@ The supported production shape is one application container on a Linux host, a n
 
 Run `docker compose --env-file <operator-env-file> up -d`. The application listens on internal port 8080 and stores SQLite plus files in the `skill-data` named volume.
 
-Configure the reverse proxy to reach the Compose service on the same host. It must terminate TLS, preserve the external host, and set `X-Forwarded-Proto: https`. The app rejects direct production requests that did not arrive through a trusted proxy. `/healthz` is the container health endpoint; `/version` returns the build version through the proxy.
+Configure the reverse proxy to reach the Compose service on the same host. It must terminate TLS, preserve the external host, and set `X-Forwarded-Proto: https`. The app rejects direct production requests that did not arrive through a trusted proxy. `/healthz` is the container health endpoint; its own loopback probe is allowed for container health, while `/version` returns the build version through the proxy.
 
 Use `docker compose ps` and `docker inspect --format '{{json .State.Health}}' <container>` to inspect health. The image runs as UID/GID 65532 with a read-only root filesystem and no Linux capabilities.
 

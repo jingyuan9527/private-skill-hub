@@ -23,6 +23,7 @@ WORKDIR /app
 COPY --from=build /out/skill-web /app/skill-web
 COPY --from=build /etc/passwd /etc/passwd
 COPY --from=build /etc/group /etc/group
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build --chown=65532:65532 /out/data /data
 
 USER 65532:65532

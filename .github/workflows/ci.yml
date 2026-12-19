@@ -48,25 +48,25 @@ jobs:
             if [ -n "$container_id" ]; then
               docker rm --force "$container_id" >/dev/null 2>&1 || true
             fi
+            docker volume rm skill-data-ci >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
+          docker volume create skill-data-ci >/dev/null
           container_id=$(docker run --detach --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m \
-            --volume "$PWD/.ci-data:/data" \
+            --volume skill-data-ci:/data \
             -e SKILLS_ACCESS_PASSWORD=ci-only-password \
-            -e SKILLS_LOCAL_HTTP=1 \
             -e SKILLS_LISTEN_ADDR=0.0.0.0:8080 \
-            --publish 127.0.0.1::8080 \
+            -e SKILLS_PUBLIC_BASE_URL=https://skills.example.test \
+            -e SKILLS_TRUSTED_PROXIES=10.0.0.10 \
             private-skill-hub:ci)
-          host_port=$(docker port "$container_id" 8080/tcp | awk -F: '{print $NF}')
           for attempt in $(seq 1 30); do
-            if curl --fail --silent "http://127.0.0.1:${host_port}/healthz" >/tmp/health.json; then
+            if docker exec "$container_id" /app/skill-web -healthcheck >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
-          test "$(cat /tmp/health.json)" = '{"status":"ok"}'
-          test "$(docker inspect --format '{{.Config.User}}' "$container_id")" = "65532:65532"
           test "$(docker exec "$container_id" /app/skill-web -healthcheck >/dev/null && echo healthy)" = healthy
+          test "$(docker inspect --format '{{.Config.User}}' "$container_id")" = "65532:65532"
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -83,6 +83,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
+      - name: Derive lowercase GHCR image name
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -96,8 +98,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
           build-args: |
             VERSION=${{ github.ref_name }}
           labels: |
@@ -107,6 +109,6 @@ jobs:
       - name: Publish immutable package attestation
         uses: actions/attest-build-provenance@v2
         with:
-          subject-name: ghcr.io/${{ github.repository }}
+          subject-name: ${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
