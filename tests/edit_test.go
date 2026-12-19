@@ -1,11 +1,16 @@
 package tests
 
 import (
+	"context"
+	"database/sql"
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -201,6 +206,208 @@ func TestStaleEditorCannotOverwriteNewerVersion(t *testing.T) {
 	versions := extractVersionNumbers(t, string(detailBody))
 	if len(versions) != 2 || versions[0] != "2" || versions[1] != "1" {
 		t.Fatalf("version history after conflict = %v, want v2 then v1", versions)
+	}
+}
+
+func TestConcurrentSavesFromSameVersionHaveExactlyOneWinner(t *testing.T) {
+	app := launchApplication(t, testAccessPassword, t.TempDir()+"/data")
+	clientOne := httpClient(t)
+	csrfOne := loginForCSRF(t, clientOne, app.baseURL)
+	clientTwo := httpClient(t)
+	csrfTwo := loginForCSRF(t, clientTwo, app.baseURL)
+	location := createSkillLocation(t, clientOne, app.baseURL, csrfOne, map[string]string{
+		"name":        "Race skill",
+		"summary":     "Only one concurrent save wins",
+		"category":    "其他",
+		"description": "# Race\n\nOriginal.\n",
+	})
+	skillID := strings.TrimPrefix(location, "/skills/")
+
+	requestOne := newSkillEditRequest(t, app.baseURL, skillID, csrfOne, map[string]string{
+		"version":     "1",
+		"revision":    "1",
+		"name":        "Race skill",
+		"summary":     "Only one concurrent save wins",
+		"category":    "其他",
+		"description": "# Race\n\nWinner one.\n",
+	})
+	requestTwo := newSkillEditRequest(t, app.baseURL, skillID, csrfTwo, map[string]string{
+		"version":     "1",
+		"revision":    "1",
+		"name":        "Race skill",
+		"summary":     "Only one concurrent save wins",
+		"category":    "其他",
+		"description": "# Race\n\nWinner two.\n",
+	})
+
+	type result struct {
+		status  int
+		content string
+		err     error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	var wait sync.WaitGroup
+	send := func(client *http.Client, request *http.Request, content string) {
+		defer wait.Done()
+		<-start
+		response, err := client.Do(request)
+		if err != nil {
+			results <- result{err: err}
+			return
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		results <- result{status: response.StatusCode, content: content}
+	}
+	wait.Add(2)
+	go send(clientOne, requestOne, "Winner one.")
+	go send(clientTwo, requestTwo, "Winner two.")
+	close(start)
+	wait.Wait()
+	close(results)
+
+	var statuses []int
+	var winnerContent string
+	for result := range results {
+		if result.err != nil {
+			t.Fatalf("concurrent save request failed: %v", result.err)
+		}
+		statuses = append(statuses, result.status)
+		if result.status == http.StatusSeeOther {
+			winnerContent = result.content
+		}
+	}
+	sort.Ints(statuses)
+	if len(statuses) != 2 || statuses[0] != http.StatusSeeOther || statuses[1] != http.StatusConflict {
+		t.Fatalf("concurrent same-version save statuses = %v, want one 303 and one 409", statuses)
+	}
+
+	detail, err := clientOne.Get(app.baseURL + location)
+	if err != nil {
+		t.Fatalf("GET detail after race: %v", err)
+	}
+	body, _ := io.ReadAll(detail.Body)
+	_ = detail.Body.Close()
+	if detail.StatusCode != http.StatusOK || !strings.Contains(string(body), winnerContent) {
+		t.Fatalf("current content is not the winning concurrent save: status=%d body=%s", detail.StatusCode, body)
+	}
+	versions := extractVersionNumbers(t, string(body))
+	if len(versions) != 2 || versions[0] != "2" || versions[1] != "1" {
+		t.Fatalf("concurrent saves produced unexpected version history: %v", versions)
+	}
+}
+
+func TestNoOpSaveDoesNotInvalidateAConcurrentEditor(t *testing.T) {
+	app := launchApplication(t, testAccessPassword, t.TempDir()+"/data")
+	clientOne := httpClient(t)
+	csrfOne := loginForCSRF(t, clientOne, app.baseURL)
+	clientTwo := httpClient(t)
+	csrfTwo := loginForCSRF(t, clientTwo, app.baseURL)
+	location := createSkillLocation(t, clientOne, app.baseURL, csrfOne, map[string]string{
+		"name":        "No-op race",
+		"summary":     "No-op keeps state unchanged",
+		"category":    "其他",
+		"description": "# No-op\n\nOriginal.\n",
+	})
+	skillID := strings.TrimPrefix(location, "/skills/")
+
+	noOp := postSkillEdit(t, clientOne, app.baseURL, skillID, csrfOne, map[string]string{
+		"version":     "1",
+		"revision":    "1",
+		"name":        "No-op race",
+		"summary":     "No-op keeps state unchanged",
+		"category":    "其他",
+		"description": "# No-op\n\nOriginal.\n",
+	})
+	_ = noOp.Body.Close()
+	if noOp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("no-op save status = %d, want 303", noOp.StatusCode)
+	}
+
+	editPage, err := clientTwo.Get(app.baseURL + location + "/edit")
+	if err != nil {
+		t.Fatalf("GET edit page after no-op: %v", err)
+	}
+	editBody, _ := io.ReadAll(editPage.Body)
+	_ = editPage.Body.Close()
+	if !strings.Contains(string(editBody), `name="revision" value="1"`) {
+		t.Fatalf("no-op save changed the item revision: %s", editBody)
+	}
+	saved := postSkillEdit(t, clientTwo, app.baseURL, skillID, csrfTwo, map[string]string{
+		"version":     "1",
+		"revision":    "1",
+		"name":        "No-op race",
+		"summary":     "No-op keeps state unchanged",
+		"category":    "其他",
+		"description": "# No-op\n\nReal edit after no-op.\n",
+	})
+	_ = saved.Body.Close()
+	if saved.StatusCode != http.StatusSeeOther {
+		t.Fatalf("edit after unchanged no-op status = %d, want 303", saved.StatusCode)
+	}
+}
+
+func TestFailedEditRollsBackMetadataAndVersion(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	initialized := launchApplication(t, testAccessPassword, dataDir)
+	initialized.stop()
+
+	database, err := sql.Open("sqlite", filepath.Join(dataDir, "skill-web.db"))
+	if err != nil {
+		t.Fatalf("open test database: %v", err)
+	}
+	if _, err := database.ExecContext(context.Background(), `CREATE TRIGGER reject_second_version_file
+		BEFORE INSERT ON skill_files
+		WHEN NEW.version_number > 1
+		BEGIN
+			SELECT RAISE(ABORT, 'forced version file failure');
+		END`); err != nil {
+		_ = database.Close()
+		t.Fatalf("install version failure: %v", err)
+	}
+	_ = database.Close()
+
+	app := launchApplication(t, testAccessPassword, dataDir)
+	client := httpClient(t)
+	csrf := loginForCSRF(t, client, app.baseURL)
+	location := createSkillLocation(t, client, app.baseURL, csrf, map[string]string{
+		"name":        "Atomic edit",
+		"summary":     "Failure rolls back all",
+		"category":    "其他",
+		"description": "# Atomic\n\nOriginal.\n",
+	})
+	skillID := strings.TrimPrefix(location, "/skills/")
+	failed := postSkillEdit(t, client, app.baseURL, skillID, csrf, map[string]string{
+		"version":     "1",
+		"revision":    "1",
+		"name":        "Partial name",
+		"summary":     "Partial summary",
+		"category":    "文档与办公",
+		"description": "# Atomic\n\nChanged content.\n",
+	})
+	_ = failed.Body.Close()
+	if failed.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("failed edit status = %d, want 500", failed.StatusCode)
+	}
+
+	detail, err := client.Get(app.baseURL + location)
+	if err != nil {
+		t.Fatalf("GET detail after failed edit: %v", err)
+	}
+	body, _ := io.ReadAll(detail.Body)
+	_ = detail.Body.Close()
+	if detail.StatusCode != http.StatusOK {
+		t.Fatalf("GET detail after failed edit status = %d, want 200", detail.StatusCode)
+	}
+	if strings.Contains(string(body), "Partial name") || strings.Contains(string(body), "Partial summary") || strings.Contains(string(body), "Changed content.") {
+		t.Fatalf("failed edit left partial data: %s", body)
+	}
+	if !strings.Contains(string(body), "Atomic edit") || !strings.Contains(string(body), "Original.") {
+		t.Fatalf("failed edit changed the original Skill: %s", body)
+	}
+	if versions := extractVersionNumbers(t, string(body)); len(versions) != 1 || versions[0] != "1" {
+		t.Fatalf("failed edit left a version: %v", versions)
 	}
 }
 
@@ -526,6 +733,16 @@ func createSkillLocation(t *testing.T, client *http.Client, baseURL, csrf string
 
 func postSkillEdit(t *testing.T, client *http.Client, baseURL, skillID, csrf string, fields map[string]string) *http.Response {
 	t.Helper()
+	request := newSkillEditRequest(t, baseURL, skillID, csrf, fields)
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("POST edit: %v", err)
+	}
+	return response
+}
+
+func newSkillEditRequest(t *testing.T, baseURL, skillID, csrf string, fields map[string]string) *http.Request {
+	t.Helper()
 	form := url.Values{}
 	for key, value := range fields {
 		form.Set(key, value)
@@ -540,11 +757,7 @@ func postSkillEdit(t *testing.T, client *http.Client, baseURL, skillID, csrf str
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("X-CSRF-Token", csrf)
-	response, err := client.Do(request)
-	if err != nil {
-		t.Fatalf("POST edit: %v", err)
-	}
-	return response
+	return request
 }
 
 func extractVersionNumbers(t *testing.T, document string) []string {
