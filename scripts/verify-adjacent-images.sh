@@ -146,7 +146,9 @@ assert manifest["toSchemaVersion"] == 22
 database = snapshot / manifest["database"]["path"]
 assert database.is_file()
 assert hashlib.sha256(database.read_bytes()).hexdigest() == manifest["database"]["sha256"]
-for entry in manifest["files"]:
+files = manifest.get("files") or []
+assert isinstance(files, list), files
+for entry in files:
     data = (snapshot / entry["path"]).read_bytes()
     assert hashlib.sha256(data).hexdigest() == entry["sha256"]
 PY

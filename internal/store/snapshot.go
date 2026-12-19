@@ -120,7 +120,7 @@ func copyFilesSnapshot(source, destination string) ([]internalSnapshotFile, erro
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("files snapshot source is not a plain directory")
 	}
-	var entries []internalSnapshotFile
+	entries := make([]internalSnapshotFile, 0)
 	err = filepath.WalkDir(source, func(current string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr

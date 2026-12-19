@@ -202,6 +202,28 @@ func TestCurrentSchemaDoesNotTakeAnotherSnapshotOnRestart(t *testing.T) {
 	}
 }
 
+func TestEmptyFilesSnapshotManifestSerializesFilesAsArray(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	createLegacySchema21DataDir(t, dataDir)
+	launchApplication(t, testAccessPassword, dataDir)
+
+	snapshotDirs := findCompletedUpgradeSnapshots(t, dataDir)
+	if len(snapshotDirs) != 1 {
+		t.Fatalf("completed pre-migration snapshots = %d (%v), want exactly 1", len(snapshotDirs), snapshotDirs)
+	}
+	manifestBytes, err := os.ReadFile(filepath.Join(snapshotDirs[0], "manifest.json"))
+	if err != nil {
+		t.Fatalf("read internal snapshot manifest: %v", err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(manifestBytes, &raw); err != nil {
+		t.Fatalf("decode internal snapshot manifest: %v", err)
+	}
+	if got := strings.TrimSpace(string(raw["files"])); got != "[]" {
+		t.Fatalf("empty snapshot manifest files = %s, want [] rather than null", got)
+	}
+}
+
 func createLegacySchema21DataDir(t *testing.T, dataDir string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(dataDir, "files"), 0o700); err != nil {
