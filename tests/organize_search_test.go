@@ -526,6 +526,74 @@ func TestCategoriesTagsAndAssignmentsSurviveRestart(t *testing.T) {
 	}
 }
 
+func TestArchivedSkillIsExcludedFromSearchAndDoesNotBlockStoppingOrganization(t *testing.T) {
+	app := launchApplication(t, testAccessPassword, t.TempDir()+"/data")
+	client := httpClient(t)
+	csrf := loginForCSRF(t, client, app.baseURL)
+	created := createSkill(t, client, app.baseURL, csrf, map[string]string{
+		"name":        "Archived organization",
+		"summary":     "Searchable before archive",
+		"category":    "自动化与集成",
+		"description": "# Archived organization\n\nunique-archived-search-token",
+	})
+	location := created.Header.Get("Location")
+	_ = created.Body.Close()
+	if created.StatusCode != http.StatusSeeOther {
+		t.Fatalf("create status = %d, want 303", created.StatusCode)
+	}
+	skillID := strings.TrimPrefix(location, "/skills/")
+	setTag := postOrganizeForm(t, client, app.baseURL, "/skills/"+skillID+"/tags", csrf, url.Values{"tags": {"归档标签"}})
+	_ = setTag.Body.Close()
+
+	before, err := client.Get(app.baseURL + "/?q=" + url.QueryEscape("unique-archived-search-token"))
+	if err != nil {
+		t.Fatalf("search before archive: %v", err)
+	}
+	beforeBody, _ := io.ReadAll(before.Body)
+	_ = before.Body.Close()
+	if !strings.Contains(string(beforeBody), "Archived organization") {
+		t.Fatalf("active Skill missing from search before archive: %s", beforeBody)
+	}
+	archived := postArchive(t, client, app.baseURL+location+"/archive", csrf, "1")
+	_ = archived.Body.Close()
+	if archived.StatusCode != http.StatusSeeOther {
+		t.Fatalf("archive status = %d, want 303", archived.StatusCode)
+	}
+	after, err := client.Get(app.baseURL + "/?q=" + url.QueryEscape("unique-archived-search-token"))
+	if err != nil {
+		t.Fatalf("search after archive: %v", err)
+	}
+	afterBody, _ := io.ReadAll(after.Body)
+	_ = after.Body.Close()
+	if strings.Contains(string(afterBody), "Archived organization") {
+		t.Fatalf("archived Skill appeared in normal search: %s", afterBody)
+	}
+	stopCategory := postOrganizeForm(t, client, app.baseURL, "/organize/categories", csrf, url.Values{"action": {"stop"}, "name": {"自动化与集成"}})
+	_ = stopCategory.Body.Close()
+	if stopCategory.StatusCode != http.StatusSeeOther {
+		t.Fatalf("stopping category used only by archived Skill status = %d, want 303", stopCategory.StatusCode)
+	}
+	stopTag := postOrganizeForm(t, client, app.baseURL, "/organize/tags", csrf, url.Values{"action": {"stop"}, "name": {"归档标签"}})
+	_ = stopTag.Body.Close()
+	if stopTag.StatusCode != http.StatusSeeOther {
+		t.Fatalf("stopping tag used only by archived Skill status = %d, want 303", stopTag.StatusCode)
+	}
+	unarchived := postOrganizeForm(t, client, app.baseURL, "/archive/"+skillID+"/unarchive", csrf, url.Values{"revision": {"2"}})
+	_ = unarchived.Body.Close()
+	if unarchived.StatusCode != http.StatusSeeOther {
+		t.Fatalf("unarchive status = %d, want 303", unarchived.StatusCode)
+	}
+	restored, err := client.Get(app.baseURL + "/?q=" + url.QueryEscape("unique-archived-search-token"))
+	if err != nil {
+		t.Fatalf("search after unarchive: %v", err)
+	}
+	restoredBody, _ := io.ReadAll(restored.Body)
+	_ = restored.Body.Close()
+	if !strings.Contains(string(restoredBody), "Archived organization") {
+		t.Fatalf("unarchived Skill did not return to search: %s", restoredBody)
+	}
+}
+
 func zipArchive(t *testing.T, files map[string][]byte) []byte {
 	t.Helper()
 	var buffer bytes.Buffer
