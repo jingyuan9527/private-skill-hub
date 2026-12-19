@@ -66,6 +66,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) routes() {
+	s.appRoutes()
 	s.mux.HandleFunc("GET /healthz", s.health)
 	s.mux.HandleFunc("GET /version", s.buildVersion)
 	s.mux.HandleFunc("GET /login", s.loginPage)

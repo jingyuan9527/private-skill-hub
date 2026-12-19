@@ -1,5 +1,13 @@
 # syntax=docker/dockerfile:1
 
+FROM node:22-bookworm-slim AS frontend
+
+WORKDIR /src/frontend
+COPY frontend/package*.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
 FROM golang:1.24-bookworm AS build
 
 WORKDIR /src
@@ -7,6 +15,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
+RUN rm -rf ./internal/web/appdist
+COPY --from=frontend /src/frontend/dist ./internal/web/appdist
 ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath \
     -ldflags="-s -w -X main.version=${VERSION}" \

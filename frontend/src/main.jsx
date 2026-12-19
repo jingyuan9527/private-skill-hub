@@ -1,0 +1,381 @@
+import React, { useEffect, useMemo, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  Archive, ArrowLeft, BookOpen, Check, ChevronRight, CircleAlert, CircleCheck,
+  Clock, Copy, Download, ExternalLink, FileText, FolderTree, Import, Layers,
+  Link2, ListFilter, Lock, LogOut, MoreHorizontal, Moon, Plus, Search, Settings2,
+  Share2, ShieldCheck, Tag, Trash2, Upload, X
+} from 'lucide-react'
+import './styles.css'
+
+const api = {
+  async request(path, options = {}) {
+    const headers = new Headers(options.headers || {})
+    if (options.body && !(options.body instanceof FormData)) headers.set('Content-Type', 'application/json')
+    const token = document.querySelector('meta[name="csrf-token"]')?.content
+    if (token) headers.set('X-CSRF-Token', token)
+    const response = await fetch(path, { ...options, headers, credentials: 'same-origin' })
+    if (response.status === 401) {
+      window.location.assign('/login')
+      throw new Error('unauthorized')
+    }
+    const contentType = response.headers.get('content-type') || ''
+    const body = contentType.includes('json') ? await response.json() : await response.text()
+    if (!response.ok) throw new Error(body?.error || body || `Request failed (${response.status})`)
+    return body
+  },
+  get(path) { return this.request(path) },
+  send(path, method, data) { return this.request(path, { method, body: data instanceof FormData ? data : JSON.stringify(data) }) },
+}
+
+function App() {
+  const [view, setView] = useState(() => location.pathname.replace(/^\/app\/?/, '') || 'overview')
+  const [skills, setSkills] = useState([])
+  const [archived, setArchived] = useState([])
+  const [categories, setCategories] = useState([])
+  const [tags, setTags] = useState([])
+  const [query, setQuery] = useState('')
+  const [category, setCategory] = useState('')
+  const [tag, setTag] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [mobileNav, setMobileNav] = useState(false)
+  const [selected, setSelected] = useState(null)
+  const [busy, setBusy] = useState(false)
+
+  async function reload() {
+    setLoading(true)
+    setError('')
+    try {
+      const params = new URLSearchParams()
+      if (query.trim()) params.set('q', query.trim())
+      if (category) params.set('category', category)
+      if (tag) params.set('tag', tag)
+      const [skillResult, categoryResult, tagResult, archivedResult] = await Promise.all([
+        api.get(`/api/app/skills?${params}`),
+        api.get('/api/app/categories'),
+        api.get('/api/app/tags'),
+        api.get('/api/app/archive'),
+      ])
+      setSkills(skillResult.skills || [])
+      setCategories(categoryResult.categories || [])
+      setTags(tagResult.tags || [])
+      setArchived(archivedResult.skills || [])
+    } catch (err) {
+      if (err.message !== 'unauthorized') setError(err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => { reload() }, [query, category, tag])
+  useEffect(() => { setMobileNav(false) }, [view])
+
+  function go(next) {
+    setView(next)
+    setSelected(null)
+    setNotice('')
+    history.replaceState({}, '', next === 'overview' ? '/app' : `/app/${next}`)
+  }
+
+  async function openSkill(id) {
+    try {
+      const detail = await api.get(`/api/app/skills/${id}`)
+      setSelected({ ...detail, mode: 'detail' })
+      setView('skill')
+    } catch (err) { setError(err.message) }
+  }
+
+  async function mutate(action, successMessage) {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const result = await action()
+      if (successMessage) setNotice(successMessage)
+      await reload()
+      return result
+    } catch (err) {
+      setError(err.message)
+      throw err
+    } finally { setBusy(false) }
+  }
+
+  async function search(e) {
+    e?.preventDefault()
+    await reload()
+  }
+
+  const activeCount = skills.length
+  const archivedCount = archived.length
+  const navItems = [
+    ['overview', Layers, 'Skill 库', activeCount],
+    ['import', Import, '导入'],
+    ['organize', FolderTree, '分类与标签'],
+    ['archive', Archive, '归档', archivedCount],
+    ['backup', ShieldCheck, '备份与恢复'],
+  ]
+
+  return (
+    <div className="app-shell">
+      <aside className={`sidebar ${mobileNav ? 'open' : ''}`}>
+        <div className="brand">
+          <div className="brand-mark"><BookOpen size={19} /></div>
+          <div><strong>Skill Vault</strong><span>PRIVATE KNOWLEDGE</span></div>
+        </div>
+        <div className="workspace-label">我的空间</div>
+        <nav className="primary-nav">
+          {navItems.map(([key, Icon, label, count]) => (
+            <button key={key} className={view === key ? 'active' : ''} onClick={() => go(key)}>
+              <Icon size={17} /><span>{label}</span>{count !== undefined && <em>{count}</em>}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="secure-note"><Lock size={15} /><div><strong>私有仓库</strong><span>仅限你访问</span></div></div>
+          <button className="profile" onClick={() => api.send('/api/app/logout', 'POST', {}).then(() => location.assign('/login'))}>
+            <div className="avatar">A</div><div><strong>管理员</strong><span>本地实例</span></div><LogOut size={16} />
+          </button>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <button className="mobile-menu" aria-label="打开导航" onClick={() => setMobileNav(v => !v)}><MoreHorizontal size={22} /></button>
+          {view === 'skill' && selected ? (
+            <div className="breadcrumb"><button onClick={() => { go('overview'); }}><ArrowLeft size={16} /> 全部 Skill</button><ChevronRight size={14} /><span>{selected.name}</span></div>
+          ) : <div className="breadcrumb"><span>私人 Skill 仓库</span></div>}
+          <div className="top-actions">
+            <span className="status-pill"><span className="dot" /> 已连接</span>
+            <button className="icon-btn" aria-label="帮助" title="帮助"><CircleAlert size={18} /></button>
+          </div>
+        </header>
+
+        {notice && <div className="toast success"><CircleCheck size={17} />{notice}</div>}
+        {error && <div className="toast error"><CircleAlert size={17} />{error}<button onClick={() => setError('')}><X size={14} /></button></div>}
+
+        {view === 'overview' && <Overview
+          skills={skills} categories={categories} tags={tags} loading={loading}
+          query={query} setQuery={setQuery} category={category} setCategory={setCategory} tag={tag} setTag={setTag}
+          onSearch={search} onOpen={openSkill} onNew={() => go('create')} onImport={() => go('import')} onOrganize={() => go('organize')}
+        />}
+        {view === 'create' && <SkillForm categories={categories} onCancel={() => go('overview')} onSubmit={async data => {
+          const skill = await mutate(() => api.send('/api/app/skills', 'POST', data), 'Skill 已创建')
+          setSelected({ ...skill, mode: 'detail' }); setView('skill')
+        }} busy={busy} />}
+        {view === 'skill' && selected && <SkillDetail
+          skill={selected} categories={categories} tags={tags} busy={busy}
+          onBack={() => go('overview')}
+          onRefresh={async () => { const next = await api.get(`/api/app/skills/${selected.id}`); setSelected({ ...next, mode: selected.mode || 'detail' }) }}
+          onMutate={mutate}
+        />}
+        {view === 'organize' && <Organize categories={categories} tags={tags} onBack={() => go('overview')} onMutate={mutate} />}
+        {view === 'import' && <ImportPanel categories={categories} hasImportRoot={false} onBack={() => go('overview')} onMutate={mutate} onCreated={async id => { await openSkill(id) }} />}
+        {view === 'archive' && <ArchivePanel skills={archived} onBack={() => go('overview')} onMutate={mutate} onOpen={openSkill} />}
+        {view === 'backup' && <BackupPanel onBack={() => go('overview')} onMutate={mutate} />}
+      </main>
+    </div>
+  )
+}
+
+function Overview({ skills, categories, tags, loading, query, setQuery, category, setCategory, tag, setTag, onSearch, onOpen, onNew, onImport, onOrganize }) {
+  return <div className="page">
+    <section className="hero-row">
+      <div><p className="eyebrow">LIBRARY</p><h1>我的 Skill 库</h1><p className="subtitle">集中收纳、整理并分享你的私人 AI 能力。</p></div>
+      <div className="hero-actions"><button className="btn secondary" onClick={onImport}><Import size={16} /> 导入 Skill</button><button className="btn primary" onClick={onNew}><Plus size={17} /> 新建 Skill</button></div>
+    </section>
+    <section className="stat-row">
+      <Stat icon={Layers} label="活跃 Skill" value={skills.length} hint="当前可用" tone="blue" />
+      <Stat icon={FolderTree} label="主分类" value={categories.filter(c => c.active).length} hint="已启用" tone="violet" />
+      <Stat icon={Tag} label="标签" value={tags.filter(t => t.active).length} hint="灵活组织" tone="amber" />
+    </section>
+    <section className="toolbar">
+      <form className="searchbox" onSubmit={onSearch}><Search size={17} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索名称、简介、标签、正文或附件名…" aria-label="搜索 Skill" /><kbd>⌘ K</kbd></form>
+      <select aria-label="筛选主分类" value={category} onChange={e => setCategory(e.target.value)}><option value="">全部分类</option>{categories.filter(c => c.active).map(c => <option key={c.id} value={c.name}>{c.name}</option>)}</select>
+      <select aria-label="筛选标签" value={tag} onChange={e => setTag(e.target.value)}><option value="">全部标签</option>{tags.filter(t => t.active).map(t => <option key={t.id} value={t.name}>{t.name}</option>)}</select>
+      <button className="btn secondary compact" onClick={onOrganize}><ListFilter size={15} /> 管理分类</button>
+    </section>
+    {loading ? <div className="empty"><div className="spinner" /><strong>正在加载你的 Skill…</strong></div> : skills.length === 0 ? <div className="empty"><div className="empty-icon"><BookOpen size={25} /></div><h3>还没有匹配的 Skill</h3><p>创建第一个 Skill，或导入 ZIP、本地目录和公开 GitHub 仓库。</p><button className="btn primary" onClick={onNew}><Plus size={16} /> 新建 Skill</button></div> : <div className="skill-grid">
+      {skills.map(skill => <SkillCard key={skill.id} skill={skill} onOpen={() => onOpen(skill.id)} />)}
+    </div>}
+  </div>
+}
+
+function Stat({ icon: Icon, label, value, hint, tone }) {
+  return <div className={`stat-card ${tone}`}><div className="stat-icon"><Icon size={19} /></div><div><span>{label}</span><strong>{value}</strong><small>{hint}</small></div></div>
+}
+
+function SkillCard({ skill, onOpen }) {
+  return <article className="skill-card" onClick={onOpen}>
+    <div className="card-top"><div className="skill-glyph"><FileText size={20} /></div><span className="category-chip">{skill.category}</span><button className="ghost-icon" aria-label={`打开 ${skill.name}`}><ChevronRight size={18} /></button></div>
+    <h3>{skill.name}</h3><p>{skill.summary}</p>
+    <div className="tag-list">{skill.tags?.slice(0, 3).map(tag => <span key={tag}><Tag size={12} />{tag}</span>)}{skill.tags?.length > 3 && <span className="more-tags">+{skill.tags.length - 3}</span>}</div>
+    <div className="card-foot"><span><Clock size={13} /> v{skill.version}</span><span className="source-label">{skill.source === 'web' ? '网页创建' : skill.source}</span></div>
+  </article>
+}
+
+function SkillDetail({ skill, categories, tags, busy, onBack, onRefresh, onMutate }) {
+  const [tab, setTab] = useState('overview')
+  const [editing, setEditing] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  const [preview, setPreview] = useState(null)
+  const [shares, setShares] = useState(null)
+  const [versions, setVersions] = useState(null)
+  const [newShare, setNewShare] = useState({ version: skill.version, expires_in: '7d' })
+  const [createdLink, setCreatedLink] = useState('')
+
+  useEffect(() => { document.title = `${skill.name} · Skill Vault`; return () => { document.title = 'Skill Vault' } }, [skill.name])
+  async function loadShares() { setShares(await api.get(`/api/app/skills/${skill.id}/shares`)) }
+  async function loadVersions() { setVersions(await api.get(`/api/app/skills/${skill.id}/versions`)) }
+  useEffect(() => { if (tab === 'shares') { loadShares(); loadVersions() } if (tab === 'versions') loadVersions() }, [tab, skill.id])
+
+  async function saveEdit(data) {
+    await onMutate(() => api.send(`/api/app/skills/${skill.id}`, 'PUT', {
+      ...data, expectedVersion: skill.version, expectedRevision: skill.revision,
+    }), '已保存新版本')
+    setEditing(false)
+    await onRefresh()
+  }
+  async function archive() { await onMutate(() => api.send(`/api/app/skills/${skill.id}/archive`, 'POST', { expectedRevision: skill.revision }), 'Skill 已归档'); onBack() }
+  async function addTags(names) { await onMutate(() => api.send(`/api/app/skills/${skill.id}/tags`, 'PUT', { tags: names }), '标签已更新'); await onRefresh() }
+  async function move(category) { await onMutate(() => api.send(`/api/app/skills/${skill.id}/move`, 'PUT', { category }), '分类已更新'); await onRefresh() }
+  async function createShare() { const result = await onMutate(() => api.send(`/api/app/skills/${skill.id}/shares`, 'POST', newShare), '分享链接已创建'); setCreatedLink(result.url); await loadShares() }
+  async function revoke(id) { await onMutate(() => api.send(`/api/app/skills/${skill.id}/shares/${id}/revoke`, 'POST', {}), '分享链接已撤销'); await loadShares() }
+
+  if (editing) return <div className="page"><SkillForm categories={categories} initial={skill} busy={busy} onCancel={() => setEditing(false)} onSubmit={saveEdit} title={`编辑 ${skill.name}`} /></div>
+
+  return <div className="page detail-page">
+    <div className="detail-heading"><div className="detail-icon"><FileText size={25} /></div><div><div className="detail-kicker"><span className="category-chip">{skill.category}</span><span>v{skill.version}</span><span>revision {skill.revision}</span></div><h1>{skill.name}</h1><p>{skill.summary}</p></div><div className="detail-actions"><button className="btn secondary" onClick={() => setEditing(true)}><Settings2 size={16} /> 编辑</button><button className="btn danger-soft" onClick={archive}><Archive size={16} /> 归档</button></div></div>
+    <div className="detail-tabs" role="tablist">{[['overview','概览'],['versions','版本历史'],['files','附件'],['shares','分享']].map(([key,label]) => <button key={key} role="tab" aria-selected={tab===key} className={tab===key?'active':''} onClick={() => setTab(key)}>{label}</button>)}</div>
+    {tab === 'overview' && <div className="detail-columns">
+      <section className="panel readme"><div className="panel-head"><h2><BookOpen size={17} /> 使用说明</h2><span className="safe-label"><ShieldCheck size={14} /> 安全预览</span></div><MarkdownPreview markdown={skill.markdown} /></section>
+      <aside className="detail-side"><section className="panel"><h3>归属</h3><label>主分类<select value={skill.category} onChange={e => move(e.target.value)}>{categories.filter(c => c.active).map(c => <option key={c.id} value={c.name}>{c.name}</option>)}</select></label><label>标签</label><TagEditor allTags={tags} selected={skill.tags || []} onSave={addTags} /></section><section className="panel"><h3>来源信息</h3><InfoRow label="创建方式" value={skill.source === 'web' ? '网页创建' : skill.source} />{skill.sourceRepository && <InfoRow label="仓库" value={skill.sourceRepository} />}<InfoRow label="当前版本" value={`v${skill.version}`} /><a className="btn secondary full" href={`/skills/${skill.id}/download`}><Download size={15} /> 下载规范 ZIP</a></section><section className="panel danger-panel"><h3>危险区域</h3><p>归档后 Skill 会从日常列表中隐藏，之后可在归档页面恢复。</p></section></aside>
+    </div>}
+    {tab === 'versions' && <section className="panel"><div className="panel-head"><h2>版本历史</h2><span>保留每一次变更</span></div>{versions ? <VersionTable versions={versions} skillId={skill.id} onRefresh={async () => { await loadVersions(); await onRefresh() }} /> : <div className="loading-line">加载版本…</div>}</section>}
+    {tab === 'files' && <FileBrowser skillId={skill.id} version={skill.version} onPreview={setPreview} />}
+    {tab === 'shares' && <SharesPanel shares={shares} versions={versions} skill={skill} newShare={newShare} setNewShare={setNewShare} createdLink={createdLink} onCreate={createShare} onRevoke={revoke} />}
+    {preview && <PreviewModal preview={preview} onClose={() => setPreview(null)} />}
+  </div>
+}
+
+function InfoRow({ label, value }) { return <div className="info-row"><span>{label}</span><strong>{value}</strong></div> }
+
+function MarkdownPreview({ markdown }) {
+  const blocks = useMemo(() => parseMarkdown(markdown || ''), [markdown])
+  return <article className="markdown">{blocks.map((b, i) => {
+    if (b.type === 'heading') return React.createElement(b.level === 1 ? 'h2' : 'h3', { key: i }, b.text)
+    if (b.type === 'code') return <pre key={i}><code>{b.text}</code></pre>
+    if (b.type === 'list') return <ul key={i}>{b.items.map((item, j) => <li key={j}>{item}</li>)}</ul>
+    if (b.type === 'quote') return <blockquote key={i}>{b.text}</blockquote>
+    return <p key={i}>{b.text}</p>
+  })}</article>
+}
+
+function parseMarkdown(source) {
+  const lines = source.replace(/\r\n/g, '\n').split('\n')
+  const out = []
+  let code = null
+  let list = null
+  for (const line of lines) {
+    if (line.startsWith('```')) {
+      if (code) { out.push({ type: 'code', text: code.join('\n') }); code = null } else { if (list) { out.push(list); list = null } code = [] }
+      continue
+    }
+    if (code) { code.push(line); continue }
+    const heading = line.match(/^(#{1,2})\s+(.*)$/)
+    if (heading) { if (list) { out.push(list); list = null } out.push({ type: 'heading', level: heading[1].length, text: stripMarkdown(heading[2]) }); continue }
+    if (/^\s*[-*]\s+/.test(line)) { if (!list) list = { type: 'list', items: [] }; list.items.push(stripMarkdown(line.replace(/^\s*[-*]\s+/, ''))); continue }
+    if (list) { out.push(list); list = null }
+    if (line.startsWith('> ')) { out.push({ type: 'quote', text: stripMarkdown(line.slice(2)) }); continue }
+    if (line.trim()) out.push({ type: 'paragraph', text: stripMarkdown(line) })
+  }
+  if (list) out.push(list)
+  if (code) out.push({ type: 'code', text: code.join('\n') })
+  return out
+}
+
+function stripMarkdown(value) { return value.replace(/\*\*(.+?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1') }
+
+function SkillForm({ categories, initial, onCancel, onSubmit, busy, title }) {
+  const [form, setForm] = useState({ name: initial?.name || '', summary: initial?.summary || '', category: initial?.category || categories.find(c => c.active)?.name || '', markdown: initial?.markdown || '# 新 Skill\n\n在这里写下你的 Skill 说明与操作步骤。\n' })
+  const set = (key, value) => setForm(v => ({ ...v, [key]: value }))
+  return <section className="panel form-panel"><div className="panel-head"><div><p className="eyebrow">AUTHORING</p><h2>{title || '新建 Skill'}</h2><span>一个清晰的说明，让能力可以复用。</span></div><button className="icon-btn" onClick={onCancel}><X size={19} /></button></div>
+    <form className="skill-form" onSubmit={e => { e.preventDefault(); onSubmit(form) }}>
+      <div className="form-row"><label>名称<input value={form.name} maxLength={120} required onChange={e => set('name', e.target.value)} placeholder="例如：SQL 审查助手" /></label><label>主分类<select value={form.category} required onChange={e => set('category', e.target.value)}><option value="">选择主分类</option>{categories.filter(c => c.active || c.name === initial?.category).map(c => <option key={c.id} value={c.name}>{c.name}</option>)}</select></label></div>
+      <label>简介<textarea rows="2" maxLength={500} required value={form.summary} onChange={e => set('summary', e.target.value)} placeholder="用一句话说明它的用途和适用场景。" /></label>
+      <label className="editor-label"><span>SKILL.md</span><small>支持 Markdown、标题、列表和代码块</small><textarea className="markdown-editor" required value={form.markdown} onChange={e => set('markdown', e.target.value)} /></label>
+      <div className="form-footer"><button type="button" className="btn secondary" onClick={onCancel}>取消</button><button className="btn primary" disabled={busy}><Check size={16} /> {busy ? '保存中…' : '保存 Skill'}</button></div>
+    </form>
+  </section>
+}
+
+function TagEditor({ allTags, selected, onSave }) {
+  const [values, setValues] = useState(selected || [])
+  const [input, setInput] = useState('')
+  const options = allTags.filter(t => t.active && !values.includes(t.name))
+  function add(value) { const name = value.trim(); if (name && !values.includes(name)) setValues(v => [...v, name]); setInput('') }
+  return <div className="tag-editor"><div className="selected-tags">{values.map(v => <span key={v}>{v}<button type="button" onClick={() => setValues(vs => vs.filter(x => x !== v))}><X size={11} /></button></span>)}</div><div className="tag-input"><input value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); add(input) } }} placeholder="输入标签后回车" /><button type="button" onClick={() => add(input)}><Plus size={14} /></button></div>{options.length > 0 && <div className="tag-suggestions">{options.slice(0, 8).map(t => <button type="button" key={t.id} onClick={() => add(t.name)}>{t.name}</button>)}</div>}<button type="button" className="btn secondary compact full" onClick={() => onSave(values)}>保存标签</button></div>
+}
+
+function VersionTable({ versions, skillId, onRefresh }) {
+  const [compare, setCompare] = useState({ from: versions.at(-1)?.number || 1, to: versions[0]?.number || 1 })
+  const [diff, setDiff] = useState(null)
+  async function loadDiff() { setDiff(await api.get(`/api/app/skills/${skillId}/compare?from=${compare.from}&to=${compare.to}`)) }
+  return <><div className="versions-layout"><div className="version-list">{versions.map(v => <div key={v.number} className="version-row"><div className="version-number">v{v.number}</div><div><strong>{v.restoredFrom ? `恢复自 v${v.restoredFrom}` : sourceName(v.source)}</strong><span>{v.createdAt} · {v.markdown.length} 字符</span></div><button className="btn secondary compact" onClick={async () => { await api.send(`/api/app/skills/${skillId}/restore`, 'POST', { sourceVersion: v.number, expectedVersion: versions[0].number }); await onRefresh() }}>恢复此版本</button></div>)}</div><div className="compare-box"><h3>版本比较</h3><div className="compare-selects"><select value={compare.from} onChange={e => setCompare({ ...compare, from: Number(e.target.value) })}>{versions.map(v => <option key={v.number} value={v.number}>v{v.number}</option>)}</select><span>→</span><select value={compare.to} onChange={e => setCompare({ ...compare, to: Number(e.target.value) })}>{versions.map(v => <option key={v.number} value={v.number}>v{v.number}</option>)}</select><button className="btn secondary compact" onClick={loadDiff}>比较</button></div>{diff && <pre className="diff">{diff.diff}</pre>}</div></div></>
+}
+
+function sourceName(source) { if (source === 'web') return '网页创建'; if (source === 'github') return 'GitHub 导入'; if (source === 'zip') return 'ZIP 导入'; if (source === 'directory') return '目录导入'; return source || '导入' }
+
+function FileBrowser({ skillId, version, onPreview }) {
+  const [files, setFiles] = useState(null)
+  useEffect(() => { api.get(`/api/app/skills/${skillId}/versions/${version}/files`).then(setFiles).catch(() => setFiles({ files: [] })) }, [skillId, version])
+  return <section className="panel"><div className="panel-head"><h2>附件</h2><span>{files ? `${files.files.length} 个文件` : '加载中…'}</span></div><div className="file-list">{files?.files?.map(file => <button key={file.path} className="file-row" onClick={() => onPreview({ ...file, skillId, version })}><div className="file-type">{file.previewable ? <FileText size={17} /> : <Archive size={17} />}</div><div><strong>{file.path}</strong><span>{file.size} bytes</span></div><ChevronRight size={16} /></button>)}</div>{files && files.files.length === 0 && <div className="empty small"><p>这个版本还没有额外附件。</p></div>}</section>
+}
+
+function PreviewModal({ preview, onClose }) {
+  const [data, setData] = useState(null)
+  useEffect(() => { api.get(`/api/app/skills/${preview.skillId}/versions/${preview.version}/files/${encodeURIComponent(preview.path)}`).then(setData) }, [preview])
+  return <div className="modal-backdrop" onClick={onClose}><div className="modal" onClick={e => e.stopPropagation()}><div className="panel-head"><h2>{preview.path}</h2><button className="icon-btn" onClick={onClose}><X size={19} /></button></div>{!data ? <div className="loading-line">加载预览…</div> : data.kind === 'image' ? <img className="attachment-image" src={data.dataUrl} alt={preview.path} /> : data.kind === 'text' ? <pre className="file-preview">{data.text}</pre> : <div className="empty small"><p>此文件类型不支持预览，可以下载完整 ZIP 查看。</p></div>}</div></div>
+}
+
+function SharesPanel({ shares, versions, skill, newShare, setNewShare, createdLink, onCreate, onRevoke }) {
+  return <section className="panel"><div className="panel-head"><h2>分享链接</h2><span>只读 · 固定版本 · 可撤销</span></div><p className="panel-lead">创建一个只读安装链接。收到链接的人和 Agent 无需登录主站即可查看说明并下载指定版本。</p><div className="share-create"><label>分享版本<select value={newShare.version} onChange={e => setNewShare({ ...newShare, version: Number(e.target.value) })}>{versions ? versions.map(v => <option key={v.number} value={v.number}>v{v.number}</option>) : <option value={skill.version}>v{skill.version}</option>}</select></label><label>有效期<select value={newShare.expires_in} onChange={e => setNewShare({ ...newShare, expires_in: e.target.value })}><option value="1d">1 天</option><option value="7d">7 天</option><option value="30d">30 天</option><option value="90d">90 天</option></select></label><button className="btn primary" onClick={onCreate}><Link2 size={16} /> 创建分享</button></div>{createdLink && <div className="created-link"><CircleCheck size={16} /><div><strong>链接已创建</strong><code>{createdLink}</code></div><button className="icon-btn" onClick={() => navigator.clipboard?.writeText(createdLink)} title="复制"><Copy size={16} /></button></div>}<div className="share-list">{shares?.links?.map(link => <div className="share-row" key={link.id}><div><strong>v{link.version}</strong><span>到期 {link.expiresAt}</span></div><span className={link.revokedAt ? 'state revoked' : 'state active'}>{link.revokedAt ? '已撤销' : '生效中'}</span>{!link.revokedAt && <button className="btn danger-soft compact" onClick={() => onRevoke(link.id)}>撤销</button>}</div>)}{shares && shares.links.length === 0 && <div className="empty small"><p>还没有分享链接。</p></div>}</div></section>
+}
+
+function Organize({ categories, tags, onBack, onMutate }) {
+  const [categoryName, setCategoryName] = useState('')
+  const [tagName, setTagName] = useState('')
+  return <div className="page"><div className="section-heading"><div><p className="eyebrow">ORGANIZATION</p><h1>分类与标签</h1><p className="subtitle">让每一份 Skill 都处在清晰、可找到的位置。</p></div><button className="btn secondary" onClick={onBack}><ArrowLeft size={16} /> 返回库</button></div><div className="organize-grid"><section className="panel"><div className="panel-head"><h2><FolderTree size={18} /> 主分类</h2><span>{categories.filter(c => c.active).length} 个启用</span></div><form className="inline-create" onSubmit={async e => { e.preventDefault(); if (categoryName.trim()) await onMutate(() => api.send('/api/app/categories', 'POST', { name: categoryName }), '分类已创建'); setCategoryName('') }}><input value={categoryName} onChange={e => setCategoryName(e.target.value)} placeholder="新分类名称" /><button className="btn primary compact"><Plus size={15} /> 添加</button></form><div className="manage-list">{categories.map(c => <div key={c.id} className="manage-row"><span className={c.active ? '' : 'disabled'}>{c.name}</span><span className="state">{c.active ? '启用' : '已停用'}</span>{c.active && <button className="btn secondary compact" onClick={() => onMutate(() => api.send(`/api/app/categories/stop`, 'POST', { name: c.name }), '分类已停用')}>停用</button>}</div>)}</div></section><section className="panel"><div className="panel-head"><h2><Tag size={18} /> 标签</h2><span>{tags.filter(t => t.active).length} 个启用</span></div><form className="inline-create" onSubmit={async e => { e.preventDefault(); if (tagName.trim()) await onMutate(() => api.send('/api/app/tags', 'POST', { name: tagName }), '标签已创建'); setTagName('') }}><input value={tagName} onChange={e => setTagName(e.target.value)} placeholder="新标签名称" /><button className="btn primary compact"><Plus size={15} /> 添加</button></form><div className="manage-list">{tags.map(t => <div key={t.id} className="manage-row"><span className={t.active ? '' : 'disabled'}>{t.name}</span><span className="state">{t.active ? '启用' : '已停用'}</span>{t.active && <button className="btn secondary compact" onClick={() => onMutate(() => api.send('/api/app/tags/stop', 'POST', { name: t.name }), '标签已停用')}>停用</button>}</div>)}</div></section></div></div>
+}
+
+function ImportPanel({ categories, onBack, onMutate, onCreated }) {
+  const [kind, setKind] = useState('zip')
+  const [archive, setArchive] = useState(null)
+  const [githubUrl, setGithubUrl] = useState('')
+  const [directory, setDirectory] = useState('.')
+  const [scan, setScan] = useState(null)
+  const [selected, setSelected] = useState('')
+  const [form, setForm] = useState({ name: '', summary: '', category: categories.find(c => c.active)?.name || '其他', mode: 'new' })
+  const [duplicate, setDuplicate] = useState(null)
+  async function scanSource(e) { e.preventDefault(); const data = new FormData(); if (kind === 'zip') { if (!archive) return; data.append('archive', archive) } else if (kind === 'github') data.append('github_url', githubUrl); else data.append('directory', directory); const result = await onMutate(() => api.send('/api/app/import/scan', 'POST', data)); setScan(result); setSelected(result.candidates[0]?.root || '') }
+  return <div className="page"><div className="section-heading"><div><p className="eyebrow">IMPORT</p><h1>导入 Skill</h1><p className="subtitle">先扫描候选，再选择真正要收进仓库的内容。</p></div><button className="btn secondary" onClick={onBack}><ArrowLeft size={16} /> 返回库</button></div><div className="import-layout"><section className="panel import-source"><h2>选择来源</h2><div className="segmented"><button className={kind === 'zip' ? 'active' : ''} onClick={() => setKind('zip')}><Upload size={15} /> ZIP 包</button><button className={kind === 'github' ? 'active' : ''} onClick={() => setKind('github')}><ExternalLink size={15} /> 公开 GitHub</button><button className={kind === 'directory' ? 'active' : ''} onClick={() => setKind('directory')}><FolderTree size={15} /> 本地目录</button></div><form onSubmit={scanSource}>{kind === 'zip' ? <label className="dropzone"><Upload size={25} /><strong>{archive ? archive.name : '选择 ZIP 文件'}</strong><span>支持包含多个 SKILL.md 候选的压缩包</span><input type="file" accept=".zip,application/zip" onChange={e => setArchive(e.target.files[0])} /></label> : kind === 'github' ? <label>公开 GitHub 仓库或目录地址<input value={githubUrl} onChange={e => setGithubUrl(e.target.value)} placeholder="https://github.com/owner/repo" required /></label> : <label>导入根目录下的相对目录<input value={directory} onChange={e => setDirectory(e.target.value)} placeholder="." /><small>部署时通过 SKILLS_IMPORT_ROOT 允许一个受控根目录。</small></label>}<button className="btn primary full"><Search size={16} /> 扫描候选</button></form><p className="hint"><ShieldCheck size={14} /> 不会执行包内脚本，并自动检查大小、路径和符号链接。</p></section><section className="panel import-result"><h2>候选 Skill</h2>{!scan ? <div className="empty small"><p>扫描后会在这里列出找到的 Skill。</p></div> : <><div className="candidate-list">{scan.candidates.map(c => <button key={c.root} className={selected === c.root ? 'selected' : ''} onClick={() => { setSelected(c.root); setForm(v => ({ ...v, name: c.name, summary: c.summary })); setDuplicate(null) }}><div className="skill-glyph"><FileText size={18} /></div><div><strong>{c.name}</strong><span>{c.root || '根目录'} · {c.files.length} 个文件</span></div>{selected === c.root && <Check size={17} />}</button>)}</div>{selected && <form className="skill-form import-confirm" onSubmit={async e => { e.preventDefault(); const data = new FormData(); data.append('scan', scan.scanId); data.append('candidate', selected); data.append('name', form.name); data.append('summary', form.summary); data.append('category', form.category); data.append('mode', form.mode); if (duplicate?.existing) data.append('existing', duplicate.existing); const result = await onMutate(() => api.send('/api/app/import', 'POST', data)); if (result.duplicate) { setDuplicate(result); return } await onCreated(result.id) }}><div className="form-row"><label>名称<input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required /></label><label>主分类<select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })}>{categories.filter(c => c.active).map(c => <option key={c.id} value={c.name}>{c.name}</option>)}</select></label></div><label>简介<textarea rows="2" value={form.summary} onChange={e => setForm({ ...form, summary: e.target.value })} /></label>{duplicate && <div className="duplicate-choice"><strong>发现同名 Skill</strong><span>请选择创建独立条目，或把这次内容追加为新版本。</span><select value={duplicate.existing || ''} onChange={e => { const existing = e.target.value; setDuplicate({ ...duplicate, existing }); setForm({ ...form, mode: existing ? 'version' : 'new' }) }}><option value="">新增为独立 Skill</option>{duplicate.matches.map(m => <option key={m.id} value={m.id}>追加到 {m.name}（v{m.version}）</option>)}</select></div>}<button className="btn primary"><Check size={16} /> {duplicate ? '确认导入方式' : '确认导入'}</button></form>}</>}</section></div></div>
+}
+
+function ArchivePanel({ skills, onBack, onMutate, onOpen }) {
+  return <div className="page"><div className="section-heading"><div><p className="eyebrow">ARCHIVE</p><h1>归档</h1><p className="subtitle">暂时收起，不占日常空间；内容仍然安全保留。</p></div><button className="btn secondary" onClick={onBack}><ArrowLeft size={16} /> 返回库</button></div>{skills.length === 0 ? <div className="empty"><div className="empty-icon"><Archive size={25} /></div><h3>归档是空的</h3><p>被归档的 Skill 会出现在这里。</p></div> : <div className="archive-list">{skills.map(s => <div className="archive-row" key={s.id}><div className="skill-glyph"><FileText size={19} /></div><div><strong>{s.name}</strong><span>{s.summary}</span></div><span className="category-chip">{s.category}</span><button className="btn secondary compact" onClick={() => onMutate(() => api.send(`/api/app/archive/${s.id}/unarchive`, 'POST', {}), '已取消归档')}>恢复</button><button className="btn danger-soft compact" onClick={() => { if (window.confirm(`永久删除「${s.name}」？这会清除全部版本且无法恢复。`)) onMutate(() => api.send(`/api/app/archive/${s.id}/delete`, 'POST', { confirm: 'DELETE' }), '已永久删除') }}><Trash2 size={14} /> 删除</button></div>)}</div>}</div>
+}
+
+function BackupPanel({ onBack, onMutate }) {
+  const [password, setPassword] = useState('')
+  const [file, setFile] = useState(null)
+  const [restorePassword, setRestorePassword] = useState('')
+  const [confirm, setConfirm] = useState(false)
+  const [working, setWorking] = useState(false)
+  async function exportBackup() { setWorking(true); try { const data = await api.send('/api/app/backup/export', 'POST', { password }); const bytes = Uint8Array.from(atob(data.archive), c => c.charCodeAt(0)); const url = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' })); const a = document.createElement('a'); a.href = url; a.download = 'private-skill-hub-backup.zip'; a.click(); URL.revokeObjectURL(url) } finally { setWorking(false) } }
+  async function restore(e) { e.preventDefault(); if (!file || !confirm) return; const data = new FormData(); data.append('backup', file); data.append('password', restorePassword); data.append('confirm', 'restore'); setWorking(true); try { await onMutate(() => api.send('/api/app/backup/restore', 'POST', data), '备份已恢复'); setFile(null); setConfirm(false) } finally { setWorking(false) } }
+  return <div className="page"><div className="section-heading"><div><p className="eyebrow">SAFETY</p><h1>备份与恢复</h1><p className="subtitle">把整个仓库握在自己手里。</p></div><button className="btn secondary" onClick={onBack}><ArrowLeft size={16} /> 返回库</button></div><div className="backup-grid"><section className="panel"><div className="panel-head"><h2><ShieldCheck size={18} /> 导出备份</h2><span>包含全部内容与历史</span></div><p className="panel-lead">下载完整备份包。可设置独立备份密码进行 AES-256-GCM 加密，密码丢失将无法恢复备份。</p><label>备份密码（可选）<input type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="留空则导出普通 ZIP" /></label><button className="btn primary full" onClick={exportBackup} disabled={working}><Download size={16} /> {working ? '处理中…' : '下载完整备份'}</button></section><section className="panel"><div className="panel-head"><h2><Upload size={18} /> 从备份恢复</h2><span>整库替换</span></div><p className="panel-lead warning-text">恢复会替换当前 Skill、版本、分类、标签和来源信息，并移除全部当前分享链接。登录状态和部署配置不会改变。</p><form className="skill-form" onSubmit={restore}><label>备份 ZIP<input type="file" accept=".zip,application/zip" onChange={e => setFile(e.target.files[0])} required /></label><label>备份密码（若有）<input type="password" value={restorePassword} onChange={e => setRestorePassword(e.target.value)} /></label><label className="check-label"><input type="checkbox" checked={confirm} onChange={e => setConfirm(e.target.checked)} /> 我已了解这会替换当前资料库</label><button className="btn danger full" disabled={!confirm || !file || working}><Upload size={16} /> 整库恢复</button></form></section></div></div>
+}
+
+createRoot(document.getElementById('root')).render(<App />)
