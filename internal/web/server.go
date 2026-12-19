@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -790,9 +791,117 @@ func (s *Server) sharedInstallPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无法生成下载包", http.StatusInternalServerError)
 		return
 	}
+	if prefersAgentManifest(r) {
+		s.writeShareManifest(w, r, snapshot, archive)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Vary", "Accept")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive")
 	_, _ = io.WriteString(w, sharedInstallDocument(r, snapshot, archive, s.publicBaseURL()))
+}
+
+type shareManifest struct {
+	SchemaVersion int             `json:"schemaVersion"`
+	Name          string          `json:"name"`
+	Summary       string          `json:"summary"`
+	Version       int             `json:"version"`
+	Files         []shareFileInfo `json:"files"`
+	Package       sharePackage    `json:"package"`
+}
+
+type shareFileInfo struct {
+	Path   string `json:"path"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+type sharePackage struct {
+	URL       string `json:"url"`
+	MediaType string `json:"mediaType"`
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+}
+
+func prefersAgentManifest(r *http.Request) bool {
+	jsonQuality, jsonMatched := preferredMediaQuality(r.Header.Get("Accept"), "application/json")
+	htmlQuality, htmlMatched := preferredMediaQuality(r.Header.Get("Accept"), "text/html")
+	if !jsonMatched || jsonQuality <= 0 {
+		return false
+	}
+	return !htmlMatched || jsonQuality >= htmlQuality
+}
+
+func preferredMediaQuality(accept, wanted string) (float64, bool) {
+	bestQuality := float64(-1)
+	bestSpecificity := -1
+	for _, entry := range strings.Split(accept, ",") {
+		mediaType, parameters, _ := strings.Cut(strings.TrimSpace(entry), ";")
+		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+		specificity := 0
+		switch {
+		case mediaType == wanted:
+			specificity = 2
+		case strings.HasSuffix(mediaType, "/*") && strings.HasPrefix(wanted, strings.TrimSuffix(mediaType, "*")):
+			specificity = 1
+		case mediaType == "*/*":
+			specificity = 0
+		default:
+			continue
+		}
+		quality := 1.0
+		for _, parameter := range strings.Split(parameters, ";") {
+			name, value, found := strings.Cut(strings.TrimSpace(parameter), "=")
+			if found && strings.EqualFold(strings.TrimSpace(name), "q") {
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				if err != nil || parsed < 0 || parsed > 1 {
+					quality = 0
+				} else {
+					quality = parsed
+				}
+				break
+			}
+		}
+		if specificity > bestSpecificity || (specificity == bestSpecificity && quality > bestQuality) {
+			bestSpecificity = specificity
+			bestQuality = quality
+		}
+	}
+	return bestQuality, bestSpecificity >= 0
+}
+
+func (s *Server) writeShareManifest(w http.ResponseWriter, r *http.Request, snapshot store.SharedSnapshot, archive []byte) {
+	files := make([]shareFileInfo, 0, len(snapshot.Files))
+	for _, file := range snapshot.Files {
+		sum := sha256.Sum256(file.Data)
+		files = append(files, shareFileInfo{
+			Path:   file.Path,
+			Size:   int64(len(file.Data)),
+			SHA256: hex.EncodeToString(sum[:]),
+		})
+	}
+	archiveSum := sha256.Sum256(archive)
+	base := s.publicBaseURL()
+	if base == "" {
+		base = requestPublicBase(r)
+	}
+	manifest := shareManifest{
+		SchemaVersion: 1,
+		Name:          snapshot.Name,
+		Summary:       snapshot.Summary,
+		Version:       snapshot.Link.Version,
+		Files:         files,
+		Package: sharePackage{
+			URL:       strings.TrimRight(base, "/") + "/s/" + r.PathValue("token") + "/download",
+			MediaType: "application/zip",
+			Size:      int64(len(archive)),
+			SHA256:    hex.EncodeToString(archiveSum[:]),
+		},
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Vary", "Accept")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive")
+	_ = json.NewEncoder(w).Encode(manifest)
 }
 
 func shareListDocument(csrfToken string, detail store.SkillDetail, links []store.ShareLink, capability string) string {
