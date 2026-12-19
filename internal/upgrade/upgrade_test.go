@@ -19,8 +19,10 @@ import (
 	"time"
 )
 
+const baselineRevision = "09c2e48"
+
 func TestLegacyBinaryCannotStartFromNewerSchema(t *testing.T) {
-	legacy := buildAt(t, "09c2e48", "legacy-skill-web")
+	legacy := buildAt(t, baselineRevision, "legacy-skill-web")
 	current := buildCurrent(t)
 	dataDir := t.TempDir()
 	legacyAddress := freeAddress(t)
@@ -52,7 +54,7 @@ func TestLegacyBinaryCannotStartFromNewerSchema(t *testing.T) {
 }
 
 func TestLegacyBackupRestoresTheOldProgramIntoACleanVolume(t *testing.T) {
-	legacy := buildAt(t, "09c2e48", "legacy-skill-web")
+	legacy := buildAt(t, baselineRevision, "legacy-skill-web")
 	current := buildCurrent(t)
 	oldData := t.TempDir()
 	oldAddress := freeAddress(t)
@@ -115,6 +117,11 @@ func TestLegacyBackupRestoresTheOldProgramIntoACleanVolume(t *testing.T) {
 func buildAt(t *testing.T, revision, name string) string {
 	t.Helper()
 	root := sourceRoot(t)
+	check := exec.Command("git", "cat-file", "-e", revision+"^{commit}")
+	check.Dir = root
+	if output, err := check.CombinedOutput(); err != nil {
+		t.Fatalf("missing baseline git commit %q: full git history is required (checkout fetch-depth: 0 in CI); run `git fetch --unshallow` or `git fetch origin %s` before running this test: %v\n%s", revision, revision, err, output)
+	}
 	legacyDir := t.TempDir()
 	archive := exec.Command("git", "archive", "--format=tar", revision)
 	archive.Dir = root

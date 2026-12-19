@@ -25,6 +25,10 @@ fi
 
 legacy_source="$WORK/legacy-source"
 mkdir -p "$legacy_source"
+if ! git -C "$ROOT" cat-file -e "${LEGACY_REV}^{commit}" 2>/dev/null; then
+  echo "missing baseline git commit ${LEGACY_REV}: adjacent-image verification requires full git history (CI checkout fetch-depth: 0; locally run git fetch --unshallow)" >&2
+  exit 1
+fi
 git -C "$ROOT" archive --format=tar "$LEGACY_REV" | tar -x -C "$legacy_source"
 docker build --build-arg VERSION="$LEGACY_REV" -t "$LEGACY_IMAGE" "$legacy_source"
 
@@ -41,10 +45,11 @@ PY
 run_app() {
   local image="$1" name="$2" data="$3" port="$4"
   mkdir -p "$data"
-  # The scratch image runs as UID 65532 and bind-mounted directories keep their
-  # host ownership. Make this disposable verification directory writable by
-  # that user before starting.
-  find "$data" -exec chmod 0777 {} +
+  # The scratch image runs as UID 65532 and the application enforces mode 0700
+  # on its data directory. Match the host ownership of this disposable mount so
+  # that the runtime user can both create files and chmod its own directory.
+  chown -R 65532:65532 "$data"
+  chmod 0700 "$data"
   CONTAINERS+=("$name")
   docker run --detach --name "$name" --read-only \
     --tmpfs /tmp:rw,noexec,nosuid,size=16m \
