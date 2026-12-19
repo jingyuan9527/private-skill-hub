@@ -1,110 +1,75 @@
 package main
 
 import (
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"private-skill-hub/internal/config"
+	"private-skill-hub/internal/store"
+	"private-skill-hub/internal/web"
 )
 
 func main() {
-	password := os.Getenv("SKILLS_ACCESS_PASSWORD")
-	if password == "" {
-		fmt.Fprintln(os.Stderr, "skill-web: SKILLS_ACCESS_PASSWORD must be configured")
-		os.Exit(1)
-	}
-
-	address := os.Getenv("SKILLS_LISTEN_ADDR")
-	if address == "" {
-		address = "127.0.0.1:8080"
-	}
-
-	sessionToken := make([]byte, 32)
-	if _, err := rand.Read(sessionToken); err != nil {
-		fmt.Fprintf(os.Stderr, "skill-web: create session secret: %v\n", err)
-		os.Exit(1)
-	}
-	sessionValue := fmt.Sprintf("%x", sessionToken)
-	sessionCookie := &http.Cookie{
-		Name:     "__Host-skill-web-session",
-		Value:    sessionValue,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
-	}
-	// Local HTTP development uses the same host-only scope without the Secure prefix.
-	if os.Getenv("SKILLS_LOCAL_HTTP") == "1" {
-		sessionCookie.Name = "skill-web-session"
-		sessionCookie.Secure = false
-	}
-
-	authenticated := func(r *http.Request) bool {
-		cookie, err := r.Cookie(sessionCookie.Name)
-		if err != nil {
-			return false
-		}
-		return subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(sessionValue)) == 1
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /login", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = fmt.Fprint(w, `<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<title>登录私人 Skill 仓库</title>
-<form method="post" action="/login">
-<label>访问密码 <input type="password" name="password" autocomplete="current-password" required></label>
-<button type="submit">登录</button>
-</form>
-</html>`)
-	})
-	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "无法提交登录请求", http.StatusBadRequest)
-			return
-		}
-		providedHash := sha256.Sum256([]byte(r.PostForm.Get("password")))
-		passwordHash := sha256.Sum256([]byte(password))
-		if subtle.ConstantTimeCompare(providedHash[:], passwordHash[:]) != 1 {
-			http.Error(w, "访问密码不正确", http.StatusUnauthorized)
-			return
-		}
-		http.SetCookie(w, sessionCookie)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprint(w, `<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<title>私人 Skill 仓库</title>
-<h1>私人 Skill 仓库</h1>
-</html>`)
-	})
-	mux.HandleFunc("POST /logout", func(w http.ResponseWriter, r *http.Request) {
-		expired := *sessionCookie
-		expired.MaxAge = -1
-		http.SetCookie(w, &expired)
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-	})
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if !authenticated(r) {
-			http.Redirect(w, r, "/login", http.StatusSeeOther)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = fmt.Fprint(w, `<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<title>私人 Skill 仓库</title>
-<h1>私人 Skill 仓库</h1>
-</html>`)
-	})
-
-	if err := http.ListenAndServe(address, mux); err != nil {
+	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "skill-web: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	storage, err := store.Open(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := storage.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "skill-web: close storage: %v\n", err)
+		}
+	}()
+
+	app := web.New(cfg, storage)
+	httpServer := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           app.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	serveResult := make(chan error, 1)
+	go func() {
+		serveResult <- httpServer.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveResult:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("shut down HTTP server: %w", err)
+		}
+		if err := <-serveResult; !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	}
 }
