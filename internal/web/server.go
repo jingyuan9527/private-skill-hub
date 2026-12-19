@@ -72,6 +72,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /skills/{id}/edit", s.requireSkillForm(s.updateSkill))
 	s.mux.HandleFunc("GET /skills/{id}", s.requirePageSession(s.skillDetail))
 	s.mux.HandleFunc("GET /skills/{id}/versions/{number}", s.requirePageSession(s.skillVersion))
+	s.mux.HandleFunc("GET /skills/{id}/versions/{number}/restore", s.requirePageSession(s.restoreSkillPage))
+	s.mux.HandleFunc("POST /skills/{id}/versions/{number}/restore", s.requireRestoreForm(s.restoreSkill))
 	s.mux.HandleFunc("GET /skills/{id}/compare", s.requirePageSession(s.compareSkill))
 	s.mux.HandleFunc("GET /skills/{id}/download", s.requireSession(s.downloadSkill))
 	s.mux.HandleFunc("GET /skills/import", s.requirePageSession(s.importPage))
@@ -372,6 +374,59 @@ func (s *Server) skillVersion(w http.ResponseWriter, r *http.Request) {
 	session, _ := s.authenticated(r)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = io.WriteString(w, skillVersionDocument(session.csrfToken, detail, version))
+}
+
+func (s *Server) restoreSkillPage(w http.ResponseWriter, r *http.Request) {
+	number, err := parseInt(r.PathValue("number"))
+	if err != nil || number < 1 {
+		http.NotFound(w, r)
+		return
+	}
+	version, err := s.store.GetSkillVersion(r.Context(), r.PathValue("id"), number)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, restoreSkillDocument(session.csrfToken, detail, version))
+}
+
+func (s *Server) restoreSkill(w http.ResponseWriter, r *http.Request) {
+	sourceVersion, err := parseInt(r.PathValue("number"))
+	if err != nil || sourceVersion < 1 {
+		http.NotFound(w, r)
+		return
+	}
+	expectedVersion, err := parseInt(r.PostForm.Get("version"))
+	if err != nil || expectedVersion < 1 {
+		http.Error(w, "缺少当前版本", http.StatusBadRequest)
+		return
+	}
+	expectedRevision, err := parseInt(r.PostForm.Get("revision"))
+	if err != nil || expectedRevision < 1 {
+		http.Error(w, "缺少当前修订", http.StatusBadRequest)
+		return
+	}
+	_, err = s.store.RestoreSkillVersion(r.Context(), r.PathValue("id"), sourceVersion, expectedVersion, expectedRevision)
+	if errors.Is(err, store.ErrVersionConflict) {
+		http.Error(w, "版本已变化，请重新加载并比较后再恢复", http.StatusConflict)
+		return
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, "无法恢复 Skill 版本", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/skills/"+r.PathValue("id"), http.StatusSeeOther)
 }
 
 func (s *Server) compareSkill(w http.ResponseWriter, r *http.Request) {
@@ -771,6 +826,10 @@ func (s *Server) requireSkillForm(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) requireRestoreForm(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireSkillForm(next)
+}
+
 func (s *Server) authenticated(r *http.Request) (sessionState, bool) {
 	cookie, err := r.Cookie(s.sessionCookieName())
 	if err != nil {
@@ -962,6 +1021,8 @@ func skillDetailDocument(csrfToken string, detail store.SkillDetail, versions []
 	source := detail.Source
 	if source == "web" {
 		source = "网页创建"
+	} else if strings.HasPrefix(source, "restored:") {
+		source = "恢复自 v" + strings.TrimPrefix(source, "restored:")
 	}
 	return `<!doctype html>
 <html lang="zh-CN">
@@ -1032,6 +1093,12 @@ func editSkillDocument(csrfToken string, detail store.SkillDetail) string {
 }
 
 func skillVersionDocument(csrfToken string, detail store.SkillDetail, version store.SkillVersion) string {
+	source := version.Source
+	if version.RestoredFrom > 0 {
+		source = fmt.Sprintf("恢复自 v%d", version.RestoredFrom)
+	} else if source == "web" {
+		source = "网页创建"
+	}
 	return `<!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
@@ -1039,8 +1106,27 @@ func skillVersionDocument(csrfToken string, detail store.SkillDetail, version st
 <title>` + escapeHTML(detail.Name) + ` v` + fmt.Sprint(version.Number) + ` — 私人 Skill 仓库</title>
 <p><a href="/skills/` + escapeHTML(detail.ID) + `">返回详情</a></p>
 <h1>` + escapeHTML(detail.Name) + ` — 版本 v` + fmt.Sprint(version.Number) + `</h1>
-<dl><dt>创建时间</dt><dd>` + escapeHTML(version.CreatedAt) + `</dd><dt>来源</dt><dd>` + escapeHTML(version.Source) + `</dd></dl>
+<dl><dt>创建时间</dt><dd>` + escapeHTML(version.CreatedAt) + `</dd><dt>来源</dt><dd>` + escapeHTML(source) + `</dd></dl>
+<p><a href="/skills/` + escapeHTML(detail.ID) + `/versions/` + fmt.Sprint(version.Number) + `/restore">恢复此版本</a></p>
 <article>` + renderSafeMarkdown(version.Markdown) + `</article>
+</html>`
+}
+
+func restoreSkillDocument(csrfToken string, detail store.SkillDetail, version store.SkillVersion) string {
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>确认恢复 ` + escapeHTML(detail.Name) + ` — 私人 Skill 仓库</title>
+<p><a href="/skills/` + escapeHTML(detail.ID) + `/versions/` + fmt.Sprint(version.Number) + `">返回版本 v` + fmt.Sprint(version.Number) + `</a></p>
+<h1>确认恢复 v` + fmt.Sprint(version.Number) + `</h1>
+<p>恢复会以 v` + fmt.Sprint(version.Number) + ` 的内容创建一个新版本，当前和中间版本都会保留。</p>
+<form method="post" action="/skills/` + escapeHTML(detail.ID) + `/versions/` + fmt.Sprint(version.Number) + `/restore">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+<input type="hidden" name="version" value="` + fmt.Sprint(detail.Version) + `">
+<input type="hidden" name="revision" value="` + fmt.Sprint(detail.Revision) + `">
+<button type="submit">确认恢复</button>
+</form>
 </html>`
 }
 
