@@ -1,0 +1,114 @@
+name: Verify and publish
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache: true
+      - name: Test
+        run: go test ./... -count=1
+      - name: Vet
+        run: go vet ./...
+      - name: Build
+        run: CGO_ENABLED=0 go build -o /tmp/skill-web ./cmd/skill-web
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build verification image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: private-skill-hub:ci
+          build-args: |
+            VERSION=${{ github.ref_name }}
+      - name: Smoke test image as non-root with a read-only root filesystem
+        run: |
+          container_id=""
+          cleanup() {
+            if [ -n "$container_id" ]; then
+              docker rm --force "$container_id" >/dev/null 2>&1 || true
+            fi
+            docker volume rm skill-data-ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker volume create skill-data-ci >/dev/null
+          container_id=$(docker run --detach --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+            --volume skill-data-ci:/data \
+            -e SKILLS_ACCESS_PASSWORD=ci-only-password \
+            -e SKILLS_LISTEN_ADDR=0.0.0.0:8080 \
+            -e SKILLS_PUBLIC_BASE_URL=https://skills.example.test \
+            -e SKILLS_TRUSTED_PROXIES=10.0.0.10 \
+            private-skill-hub:ci)
+          for attempt in $(seq 1 30); do
+            if docker exec "$container_id" /app/skill-web -healthcheck >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          test "$(docker exec "$container_id" /app/skill-web -healthcheck >/dev/null && echo healthy)" = healthy
+          test "$(docker inspect --format '{{.Config.User}}' "$container_id")" = "65532:65532"
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - verify
+      - image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Derive lowercase GHCR image name
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-architecture image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Publish immutable package attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

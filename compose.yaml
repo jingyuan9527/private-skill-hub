@@ -1,0 +1,28 @@
+services:
+  skill-web:
+    image: ${SKILLS_IMAGE:?Set SKILLS_IMAGE to a published GHCR tag or digest}
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    volumes:
+      - skill-data:/data
+    expose:
+      - "8080"
+    environment:
+      SKILLS_ACCESS_PASSWORD_FILE: /run/secrets/skills_access_password
+      SKILLS_PUBLIC_BASE_URL: ${SKILLS_PUBLIC_BASE_URL:?Set the public HTTPS base URL}
+      SKILLS_TRUSTED_PROXIES: ${SKILLS_TRUSTED_PROXIES:?Set the trusted reverse-proxy IPs or CIDRs}
+    secrets:
+      - skills_access_password
+
+secrets:
+  skills_access_password:
+    file: ${SKILLS_ACCESS_PASSWORD_HOST_FILE:?Create a host password file outside the repository and set its path}
+
+volumes:
+  skill-data:
