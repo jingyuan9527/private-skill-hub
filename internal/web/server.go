@@ -15,11 +15,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"private-skill-hub/internal/config"
+	"private-skill-hub/internal/importers"
 	"private-skill-hub/internal/store"
 )
 
@@ -31,6 +34,7 @@ type Server struct {
 	version  string
 	sessions *sessionStore
 	mux      *http.ServeMux
+	scans    *scanStore
 }
 
 func New(cfg config.Config, storage *store.Store, version string) *Server {
@@ -45,6 +49,7 @@ func New(cfg config.Config, storage *store.Store, version string) *Server {
 		lifetime: cfg.SessionLifetime,
 		now:      time.Now,
 	}
+	server.scans = &scanStore{items: make(map[string]stagedScan)}
 	server.routes()
 	return server
 }
@@ -69,6 +74,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /skills/{id}/versions/{number}", s.requirePageSession(s.skillVersion))
 	s.mux.HandleFunc("GET /skills/{id}/compare", s.requirePageSession(s.compareSkill))
 	s.mux.HandleFunc("GET /skills/{id}/download", s.requireSession(s.downloadSkill))
+	s.mux.HandleFunc("GET /skills/import", s.requirePageSession(s.importPage))
+	s.mux.HandleFunc("POST /skills/import/scan", s.requireImportForm(s.scanImport))
+	s.mux.HandleFunc("POST /skills/import", s.requireImportForm(s.importSelected))
 	s.mux.HandleFunc("GET /", s.home)
 }
 
@@ -406,7 +414,8 @@ func (s *Server) downloadSkill(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	_, files, err := s.store.SkillFiles(r.Context(), detail.ID)
+	version := detail.Version
+	files, err := s.store.SkillVersionFiles(r.Context(), detail.ID, version)
 	if err != nil {
 		http.Error(w, "无法读取 Skill 文件", http.StatusInternalServerError)
 		return
@@ -414,13 +423,15 @@ func (s *Server) downloadSkill(w http.ResponseWriter, r *http.Request) {
 	var archive bytes.Buffer
 	writer := zip.NewWriter(&archive)
 	directory := "skill-" + detail.ID
-	for path, content := range files {
-		entry, err := writer.Create(directory + "/" + path)
+	for _, file := range files {
+		header := &zip.FileHeader{Name: directory + "/" + file.Path, Method: zip.Deflate}
+		header.SetMode(fileMode(file.Mode))
+		entry, err := writer.CreateHeader(header)
 		if err != nil {
 			http.Error(w, "无法生成下载包", http.StatusInternalServerError)
 			return
 		}
-		if _, err := entry.Write(content); err != nil {
+		if _, err := entry.Write(file.Data); err != nil {
 			http.Error(w, "无法生成下载包", http.StatusInternalServerError)
 			return
 		}
@@ -433,6 +444,257 @@ func (s *Server) downloadSkill(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="skill.zip"`)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(archive.Bytes())
+}
+
+func fileMode(value uint32) os.FileMode {
+	mode := os.FileMode(value & 0o777)
+	if mode == 0 {
+		return 0o644
+	}
+	return mode
+}
+
+type stagedScan struct {
+	Expires    time.Time
+	Snapshot   importers.Snapshot
+	SourceKind string
+}
+
+type scanStore struct {
+	mu    sync.Mutex
+	items map[string]stagedScan
+}
+
+func (s *scanStore) put(snapshot importers.Snapshot, kind string) string {
+	id := snapshot.ID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for key, item := range s.items {
+		if !now.Before(item.Expires) {
+			delete(s.items, key)
+		}
+	}
+	s.items[id] = stagedScan{Expires: now.Add(30 * time.Minute), Snapshot: snapshot, SourceKind: kind}
+	return id
+}
+
+func (s *scanStore) get(id string) (stagedScan, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.items[id]
+	if !ok || !time.Now().Before(item.Expires) {
+		delete(s.items, id)
+		return stagedScan{}, false
+	}
+	return item, true
+}
+
+func (s *Server) importPage(w http.ResponseWriter, r *http.Request) {
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, importPageDocument(session.csrfToken, s.config.ImportRoot != ""))
+}
+
+func (s *Server) requireImportForm(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		session, ok := s.authenticated(r)
+		if !ok {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+		if err := r.ParseMultipartForm(48 << 20); err != nil && len(r.PostForm) == 0 {
+			http.Error(w, "无法读取导入请求", http.StatusBadRequest)
+			return
+		}
+		provided := r.Header.Get("X-CSRF-Token")
+		if provided == "" {
+			provided = r.PostForm.Get("_csrf")
+		}
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(session.csrfToken)) != 1 {
+			http.Error(w, "跨站请求校验失败", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) scanImport(w http.ResponseWriter, r *http.Request) {
+	limits := importers.Limits{MaxFileBytes: s.config.ImportLimits.MaxFileBytes, MaxTotalBytes: s.config.ImportLimits.MaxTotalBytes, MaxFiles: s.config.ImportLimits.MaxFiles}
+	var snapshot importers.Snapshot
+	var kind string
+	var err error
+	if header, _, formErr := r.FormFile("archive"); formErr == nil {
+		defer header.Close()
+		var file *os.File
+		file, err = os.CreateTemp("", "skill-import-*.zip")
+		if err != nil {
+			http.Error(w, "无法保存上传的 ZIP", http.StatusInternalServerError)
+			return
+		}
+		path := file.Name()
+		defer os.Remove(path)
+		if _, err = io.Copy(file, header); err == nil {
+			err = file.Close()
+		}
+		if err == nil {
+			snapshot, err = importers.ScanZIP(path, limits)
+		}
+		kind = "zip"
+	} else if s.config.ImportRoot != "" {
+		requested := strings.TrimSpace(r.FormValue("directory"))
+		if requested == "" {
+			requested = "."
+		}
+		if filepath.IsAbs(requested) || strings.HasPrefix(requested, "/") || strings.HasPrefix(requested, "\\") || strings.Contains(requested, "..") {
+			http.Error(w, "导入目录名无效", http.StatusBadRequest)
+			return
+		}
+		root := filepath.Clean(s.config.ImportRoot)
+		target := filepath.Clean(filepath.Join(root, requested))
+		relative, relErr := filepath.Rel(root, target)
+		if relErr != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			http.Error(w, "导入目录名无效", http.StatusBadRequest)
+			return
+		}
+		snapshot, err = importers.ScanDirectory(target, limits)
+		kind = "directory"
+	} else {
+		http.Error(w, "请上传 ZIP 或配置本地导入目录", http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		http.Error(w, "无法扫描导入包: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	scanID := s.scans.put(snapshot, kind)
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, importScanDocument(scanID, session.csrfToken, snapshot.Candidates, kind))
+}
+
+func (s *Server) importSelected(w http.ResponseWriter, r *http.Request) {
+	scan, ok := s.scans.get(r.FormValue("scan"))
+	if !ok {
+		http.Error(w, "导入候选已过期，请重新扫描", http.StatusBadRequest)
+		return
+	}
+	root := r.FormValue("candidate")
+	var selected *importers.Candidate
+	for i := range scan.Snapshot.Candidates {
+		if scan.Snapshot.Candidates[i].Root == root {
+			selected = &scan.Snapshot.Candidates[i]
+			break
+		}
+	}
+	if selected == nil {
+		http.Error(w, "请选择要导入的候选 Skill", http.StatusBadRequest)
+		return
+	}
+	name := r.FormValue("name")
+	if name == "" {
+		name = selected.Name
+	}
+	summary := r.FormValue("summary")
+	if summary == "" {
+		summary = selected.Summary
+	}
+	category := r.FormValue("category")
+	if category == "" {
+		category = "其他"
+	}
+	mode := r.FormValue("mode")
+	existingID := ""
+	if mode != "new" && mode != "version" {
+		matches, err := s.store.FindSkillsByName(r.Context(), name)
+		if err != nil {
+			http.Error(w, "无法检查同名 Skill", http.StatusInternalServerError)
+			return
+		}
+		if len(matches) > 0 {
+			session, _ := s.authenticated(r)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, duplicateImportDocument(session.csrfToken, scan.Snapshot.ID, root, name, summary, category, matches))
+			return
+		}
+	}
+	if mode == "version" {
+		existingID = r.FormValue("existing")
+		if existingID == "" {
+			http.Error(w, "请选择要追加版本的现有 Skill", http.StatusBadRequest)
+			return
+		}
+	}
+	files := make([]store.PackageFile, 0, len(selected.Files))
+	for _, file := range selected.Files {
+		files = append(files, store.PackageFile{Path: file.Path, Data: file.Data, Mode: uint32(file.Mode)})
+	}
+	skill, err := s.store.ImportSkill(r.Context(), store.ImportedSkill{
+		Name: name, Summary: summary, Category: category, Files: files,
+		SourceKind: scan.SourceKind, SourceLabel: selected.Root,
+		ExistingID: existingID,
+	})
+	if err != nil {
+		http.Error(w, "无法保存导入的 Skill", http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, "/skills/"+skill.ID, http.StatusSeeOther)
+}
+
+func duplicateImportDocument(csrfToken, scanID, candidate, name, summary, category string, matches []store.Skill) string {
+	var options strings.Builder
+	for _, match := range matches {
+		options.WriteString(`<option value="` + escapeHTML(match.ID) + `">` + escapeHTML(match.Name) + ` — ` + escapeHTML(match.Category) + `</option>`)
+	}
+	return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>同名 Skill</title>
+<h1>发现同名 Skill</h1>
+<form method="post" action="/skills/import"><input type="hidden" name="_csrf" value="` + csrfToken + `"><input type="hidden" name="scan" value="` + escapeHTML(scanID) + `"><input type="hidden" name="candidate" value="` + escapeHTML(candidate) + `"><input type="hidden" name="name" value="` + escapeHTML(name) + `"><input type="hidden" name="summary" value="` + escapeHTML(summary) + `"><input type="hidden" name="category" value="` + escapeHTML(category) + `">
+<button type="submit" name="mode" value="new">新增独立 Skill</button></form>
+<form method="post" action="/skills/import"><input type="hidden" name="_csrf" value="` + csrfToken + `"><input type="hidden" name="scan" value="` + escapeHTML(scanID) + `"><input type="hidden" name="candidate" value="` + escapeHTML(candidate) + `"><input type="hidden" name="name" value="` + escapeHTML(name) + `"><input type="hidden" name="summary" value="` + escapeHTML(summary) + `"><input type="hidden" name="category" value="` + escapeHTML(category) + `"><select name="existing">` + options.String() + `</select><button type="submit" name="mode" value="version">追加为版本</button></form>
+</html>`
+}
+
+func importPageDocument(csrfToken string, hasDirectoryRoot bool) string {
+	directory := ""
+	if hasDirectoryRoot {
+		directory = `<label>服务器允许目录中的相对路径 <input name="directory" placeholder="."></label><button type="submit" name="source" value="directory">扫描目录</button>`
+	}
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>导入 Skill — 私人 Skill 仓库</title>
+<p><a href="/">返回列表</a></p>
+<h1>导入 Skill</h1>
+<form method="post" action="/skills/import/scan" enctype="multipart/form-data">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+<label>ZIP <input type="file" name="archive" accept=".zip,application/zip"></label>
+<button type="submit" name="source" value="zip">扫描 ZIP</button>
+</form>
+<form method="post" action="/skills/import/scan">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+` + directory + `
+</form>
+</html>`
+}
+
+func importScanDocument(scanID, csrfToken string, candidates []importers.Candidate, kind string) string {
+	var items strings.Builder
+	for _, candidate := range candidates {
+		items.WriteString(`<li><strong>` + escapeHTML(candidate.Name) + `</strong> <small>` + escapeHTML(candidate.Root) + `</small> ` +
+			`<form method="post" action="/skills/import"><input type="hidden" name="_csrf" value="` + csrfToken + `"><input type="hidden" name="scan" value="` + escapeHTML(scanID) + `"><input type="hidden" name="candidate" value="` + escapeHTML(candidate.Root) + `"><button type="submit">确认导入</button></form></li>`)
+	}
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>选择要导入的 Skill</title>
+<p><a href="/skills/import">重新扫描</a></p>
+<h1>选择要导入的 Skill</h1>
+<p>来源：` + escapeHTML(kind) + `</p>
+<ul>` + items.String() + `</ul>
+</html>`
 }
 
 func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,6 +26,14 @@ type Config struct {
 	TrustedProxies  []*net.IPNet
 	LocalHTTP       bool
 	SessionLifetime time.Duration
+	ImportRoot      string
+	ImportLimits    ImportLimits
+}
+
+type ImportLimits struct {
+	MaxFileBytes  int64
+	MaxTotalBytes int64
+	MaxFiles      int
 }
 
 func Load() (Config, error) {
@@ -34,6 +43,7 @@ func Load() (Config, error) {
 		DataDir:         envOrDefault("SKILLS_DATA_DIR", defaultDataDir),
 		LocalHTTP:       os.Getenv("SKILLS_LOCAL_HTTP") == "1",
 		SessionLifetime: defaultSessionTTL,
+		ImportLimits:    ImportLimits{MaxFileBytes: 10 << 20, MaxTotalBytes: 50 << 20, MaxFiles: 1000},
 	}
 
 	if cfg.AccessPassword == "" {
@@ -89,6 +99,29 @@ func Load() (Config, error) {
 			return Config{}, err
 		}
 		cfg.TrustedProxies = proxies
+	}
+
+	cfg.ImportRoot = strings.TrimSpace(os.Getenv("SKILLS_IMPORT_ROOT"))
+	if raw := strings.TrimSpace(os.Getenv("SKILLS_IMPORT_MAX_FILE_BYTES")); raw != "" {
+		value, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || value <= 0 {
+			return Config{}, errors.New("SKILLS_IMPORT_MAX_FILE_BYTES must be a positive integer")
+		}
+		cfg.ImportLimits.MaxFileBytes = value
+	}
+	if raw := strings.TrimSpace(os.Getenv("SKILLS_IMPORT_MAX_TOTAL_BYTES")); raw != "" {
+		value, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || value <= 0 {
+			return Config{}, errors.New("SKILLS_IMPORT_MAX_TOTAL_BYTES must be a positive integer")
+		}
+		cfg.ImportLimits.MaxTotalBytes = value
+	}
+	if raw := strings.TrimSpace(os.Getenv("SKILLS_IMPORT_MAX_FILES")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value <= 0 {
+			return Config{}, errors.New("SKILLS_IMPORT_MAX_FILES must be a positive integer")
+		}
+		cfg.ImportLimits.MaxFiles = value
 	}
 
 	return cfg, nil

@@ -121,6 +121,8 @@ var migrations = []string{
 		FOREIGN KEY (skill_id, version_number) REFERENCES skill_versions(skill_id, number) ON DELETE CASCADE
 	);`,
 	`ALTER TABLE skills ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;`,
+	`ALTER TABLE skill_files ADD COLUMN mode INTEGER NOT NULL DEFAULT 420;`,
+	`ALTER TABLE skill_versions ADD COLUMN original_source TEXT NOT NULL DEFAULT 'web';`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -255,11 +257,33 @@ type SkillVersion struct {
 	Markdown  string
 }
 
+type VersionFile struct {
+	Path string
+	Data []byte
+	Mode uint32
+}
+
 type NewSkill struct {
 	Name     string
 	Summary  string
 	Category string
 	Markdown string
+}
+
+type PackageFile struct {
+	Path string
+	Data []byte
+	Mode uint32
+}
+
+type ImportedSkill struct {
+	Name        string
+	Summary     string
+	Category    string
+	Files       []PackageFile
+	SourceKind  string
+	SourceLabel string
+	ExistingID  string
 }
 
 const (
@@ -355,6 +379,86 @@ func (s *Store) CreateSkill(ctx context.Context, input NewSkill) (Skill, error) 
 	return Skill{ID: id, Name: input.Name, Summary: input.Summary, Category: input.Category, CreatedAt: now, Version: 1, Revision: 1, Source: "web"}, nil
 }
 
+func (s *Store) ImportSkill(ctx context.Context, input ImportedSkill) (Skill, error) {
+	input.Name = strings.TrimSpace(input.Name)
+	input.Summary = strings.TrimSpace(input.Summary)
+	input.Category = strings.TrimSpace(input.Category)
+	if input.Name == "" || len([]rune(input.Name)) > MaxSkillNameRunes || input.Summary == "" || len([]rune(input.Summary)) > MaxSkillSummaryRunes || !ValidCategory(input.Category) {
+		return Skill{}, fmt.Errorf("%w: invalid imported skill metadata", ErrInvalidSkill)
+	}
+	var markdown []byte
+	files := make([]PackageFile, 0, len(input.Files))
+	seen := make(map[string]struct{}, len(input.Files))
+	for _, file := range input.Files {
+		if file.Path == "" || strings.HasPrefix(file.Path, "/") || strings.Contains(file.Path, "..") || strings.Contains(file.Path, "\\") {
+			return Skill{}, fmt.Errorf("%w: invalid package path %q", ErrInvalidSkill, file.Path)
+		}
+		if _, exists := seen[file.Path]; exists {
+			return Skill{}, fmt.Errorf("%w: duplicate package path %q", ErrInvalidSkill, file.Path)
+		}
+		seen[file.Path] = struct{}{}
+		copyFile := file
+		copyFile.Data = append([]byte(nil), file.Data...)
+		files = append(files, copyFile)
+		if file.Path == "SKILL.md" {
+			markdown = copyFile.Data
+		}
+	}
+	if len(markdown) == 0 || len(markdown) > MaxSkillMarkdownBytes {
+		return Skill{}, fmt.Errorf("%w: imported SKILL.md is missing or invalid", ErrInvalidSkill)
+	}
+	if input.SourceKind == "" {
+		input.SourceKind = "zip"
+	}
+	id, err := randomID()
+	if err != nil {
+		return Skill{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Skill{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	version := 1
+	if input.ExistingID != "" {
+		id = input.ExistingID
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(number), 0) + 1 FROM skill_versions WHERE skill_id = ?`, id).Scan(&version); err != nil {
+			return Skill{}, err
+		}
+		if version == 1 {
+			return Skill{}, sql.ErrNoRows
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE skills SET name = ?, summary = ?, category = ?, revision = revision + 1 WHERE id = ?`, input.Name, input.Summary, input.Category, id)
+		if err != nil {
+			return Skill{}, err
+		}
+		if affected, err := result.RowsAffected(); err != nil || affected == 0 {
+			if err != nil {
+				return Skill{}, err
+			}
+			return Skill{}, sql.ErrNoRows
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO skills(id, name, summary, category, created_at, revision) VALUES (?, ?, ?, ?, ?, 1)`, id, input.Name, input.Summary, input.Category, now); err != nil {
+			return Skill{}, err
+		}
+	}
+	digest := sha256Hex(markdown)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO skill_versions(skill_id, number, created_at, source, content_digest, original_source) VALUES (?, ?, ?, ?, ?, ?)`, id, version, now, input.SourceKind, digest, input.SourceLabel); err != nil {
+		return Skill{}, err
+	}
+	for _, file := range files {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO skill_files(skill_id, version_number, path, content, mode) VALUES (?, ?, ?, ?, ?)`, id, version, file.Path, file.Data, file.Mode); err != nil {
+			return Skill{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Skill{}, err
+	}
+	return Skill{ID: id, Name: input.Name, Summary: input.Summary, Category: input.Category, CreatedAt: now, Version: version, Revision: 1, Source: input.SourceKind}, nil
+}
+
 func (s *Store) ListSkills(ctx context.Context) ([]Skill, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source
@@ -369,6 +473,23 @@ func (s *Store) ListSkills(ctx context.Context) ([]Skill, error) {
 	for rows.Next() {
 		var skill Skill
 		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CreatedAt, &skill.Version, &skill.Revision, &skill.Source); err != nil {
+			return nil, err
+		}
+		skills = append(skills, skill)
+	}
+	return skills, rows.Err()
+}
+
+func (s *Store) FindSkillsByName(ctx context.Context, name string) ([]Skill, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, summary, category, created_at FROM skills WHERE name = ? ORDER BY created_at, id`, name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var skills []Skill
+	for rows.Next() {
+		var skill Skill
+		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CreatedAt); err != nil {
 			return nil, err
 		}
 		skills = append(skills, skill)
@@ -528,6 +649,23 @@ func (s *Store) SkillFiles(ctx context.Context, id string) (int, map[string][]by
 		files[path] = content
 	}
 	return version, files, rows.Err()
+}
+
+func (s *Store) SkillVersionFiles(ctx context.Context, id string, version int) ([]VersionFile, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT path, content, mode FROM skill_files WHERE skill_id = ? AND version_number = ? ORDER BY path`, id, version)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	files := make([]VersionFile, 0)
+	for rows.Next() {
+		var file VersionFile
+		if err := rows.Scan(&file.Path, &file.Data, &file.Mode); err != nil {
+			return nil, err
+		}
+		files = append(files, file)
+	}
+	return files, rows.Err()
 }
 
 func sha256Hex(data []byte) string {
