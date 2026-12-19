@@ -186,6 +186,9 @@ func TestGitHubScanSelectsCandidateAndPinsCommit(t *testing.T) {
 			t.Fatalf("imported Skill does not expose provenance %q: %s", expected, detailText)
 		}
 	}
+	if !regexp.MustCompile(`<dt>导入时间</dt><dd>\d{4}-\d\d-\d\dT`).MatchString(detailText) {
+		t.Fatalf("imported Skill does not expose an RFC3339 import time: %s", detailText)
+	}
 	if detail.StatusCode != http.StatusOK {
 		t.Fatalf("GitHub Skill detail status = %d, want 200", detail.StatusCode)
 	}

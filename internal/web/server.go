@@ -724,7 +724,7 @@ func (s *Server) importSelected(w http.ResponseWriter, r *http.Request) {
 		SourceDirectory:     githubSourceDirectory(scan.GitHub, selected.Root),
 		SourceCommit:        githubSourceCommit(scan.GitHub),
 		SourceURL:           githubSourceURL(scan.GitHub, selected.Root),
-		SourceImportedAt:    githubSourceImportedAt(scan.GitHub),
+		SourceImportedAt:    time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	if err != nil {
 		http.Error(w, "无法保存导入的 Skill", http.StatusBadRequest)
@@ -768,13 +768,6 @@ func githubSourceURL(source *githubimporter.Source, root string) string {
 		return ""
 	}
 	return source.RepositoryURL + "/tree/" + source.Commit + "/" + githubSourceDirectory(source, root)
-}
-
-func githubSourceImportedAt(source *githubimporter.Source) string {
-	if source == nil {
-		return ""
-	}
-	return source.ImportedAt
 }
 
 func duplicateImportDocument(csrfToken, scanID, candidate, name, summary, category string, matches []store.Skill) string {

@@ -39,7 +39,6 @@ type Source struct {
 	Directory     string
 	Commit        string
 	HTMLURL       string
-	ImportedAt    string
 }
 
 type Client struct {
@@ -223,7 +222,6 @@ func (c *Client) Scan(ctx context.Context, repository URL, limits importers.Limi
 		Directory:     repository.Dir,
 		Commit:        commit.SHA,
 		HTMLURL:       repository.HTMLURL + "/tree/" + commit.SHA + "/" + repository.Dir,
-		ImportedAt:    time.Now().UTC().Format(time.RFC3339Nano),
 	}, nil
 }
 
