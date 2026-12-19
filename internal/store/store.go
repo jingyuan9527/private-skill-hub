@@ -148,6 +148,16 @@ var migrations = []string{
 	);`,
 	`ALTER TABLE skills ADD COLUMN category_id TEXT REFERENCES categories(id);`,
 	`ALTER TABLE skills ADD COLUMN archived_at TEXT;`,
+	`CREATE TABLE share_links (
+		id TEXT PRIMARY KEY,
+		skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+		version_number INTEGER NOT NULL,
+		token_hash TEXT NOT NULL UNIQUE,
+		created_at TEXT NOT NULL,
+		expires_at TEXT NOT NULL,
+		revoked_at TEXT NOT NULL DEFAULT '',
+		FOREIGN KEY (skill_id, version_number) REFERENCES skill_versions(skill_id, number) ON DELETE CASCADE
+	);`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -374,6 +384,23 @@ type VersionFile struct {
 	Path string
 	Data []byte
 	Mode uint32
+}
+
+type ShareLink struct {
+	ID        string
+	SkillID   string
+	Version   int
+	CreatedAt string
+	ExpiresAt string
+	RevokedAt string
+}
+
+type SharedSnapshot struct {
+	Link     ShareLink
+	Name     string
+	Summary  string
+	Markdown string
+	Files    []VersionFile
 }
 
 type NewSkill struct {
@@ -751,7 +778,11 @@ func (s *Store) ArchiveSkill(ctx context.Context, id string, expectedRevision in
 	if archivedAt.Valid {
 		return sql.ErrNoRows
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE skills SET archived_at = ?, revision = revision + 1 WHERE id = ?`, time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx, `UPDATE skills SET archived_at = ?, revision = revision + 1 WHERE id = ?`, now, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE share_links SET revoked_at = ? WHERE skill_id = ? AND revoked_at = ''`, now, id); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1351,6 +1382,74 @@ func (s *Store) SkillVersionFiles(ctx context.Context, id string, version int) (
 		files = append(files, file)
 	}
 	return files, rows.Err()
+}
+
+func (s *Store) CreateShareLink(ctx context.Context, id string, skillID string, version int, tokenHash, createdAt, expiresAt string) (ShareLink, error) {
+	result, err := s.db.ExecContext(ctx, `INSERT INTO share_links(id, skill_id, version_number, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		id, skillID, version, tokenHash, createdAt, expiresAt)
+	if err != nil {
+		return ShareLink{}, fmt.Errorf("create share link: %w", err)
+	}
+	if _, err := result.RowsAffected(); err != nil {
+		return ShareLink{}, err
+	}
+	return ShareLink{ID: id, SkillID: skillID, Version: version, CreatedAt: createdAt, ExpiresAt: expiresAt}, nil
+}
+
+func (s *Store) ListShareLinks(ctx context.Context, skillID string) ([]ShareLink, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, skill_id, version_number, created_at, expires_at, revoked_at FROM share_links WHERE skill_id = ? ORDER BY created_at DESC`, skillID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	links := make([]ShareLink, 0)
+	for rows.Next() {
+		var link ShareLink
+		if err := rows.Scan(&link.ID, &link.SkillID, &link.Version, &link.CreatedAt, &link.ExpiresAt, &link.RevokedAt); err != nil {
+			return nil, err
+		}
+		links = append(links, link)
+	}
+	return links, rows.Err()
+}
+
+func (s *Store) RevokeShareLink(ctx context.Context, skillID, id, revokedAt string) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE share_links SET revoked_at = ? WHERE id = ? AND skill_id = ? AND revoked_at = ''`, revokedAt, id, skillID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (s *Store) GetShareByTokenHash(ctx context.Context, tokenHash string) (SharedSnapshot, error) {
+	var snapshot SharedSnapshot
+	err := s.db.QueryRowContext(ctx, `SELECT l.id, l.skill_id, l.version_number, l.created_at, l.expires_at, l.revoked_at,
+		k.name, k.summary
+		FROM share_links l
+		JOIN skills k ON k.id = l.skill_id
+		WHERE l.token_hash = ? AND l.revoked_at = '' AND k.archived_at IS NULL`, tokenHash,
+	).Scan(&snapshot.Link.ID, &snapshot.Link.SkillID, &snapshot.Link.Version, &snapshot.Link.CreatedAt, &snapshot.Link.ExpiresAt, &snapshot.Link.RevokedAt, &snapshot.Name, &snapshot.Summary)
+	if err != nil {
+		return SharedSnapshot{}, err
+	}
+	snapshot.Files, err = s.SkillVersionFiles(ctx, snapshot.Link.SkillID, snapshot.Link.Version)
+	if err != nil {
+		return SharedSnapshot{}, err
+	}
+	for _, file := range snapshot.Files {
+		if file.Path == "SKILL.md" {
+			snapshot.Markdown = string(file.Data)
+			break
+		}
+	}
+	return snapshot, nil
 }
 
 func sha256Hex(data []byte) string {

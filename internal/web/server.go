@@ -3,11 +3,13 @@ package web
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,6 +94,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /organize/tags", s.requireCSRF(s.organizeTagAction))
 	s.mux.HandleFunc("POST /skills/{id}/tags", s.requireCSRF(s.setSkillTags))
 	s.mux.HandleFunc("POST /skills/{id}/move", s.requireCSRF(s.moveSkillCategory))
+	s.mux.HandleFunc("GET /skills/{id}/shares", s.requirePageSession(s.shareList))
+	s.mux.HandleFunc("POST /skills/{id}/shares", s.requireSkillForm(s.createShare))
+	s.mux.HandleFunc("POST /skills/{id}/shares/revoke", s.requireSkillForm(s.revokeShare))
+	s.mux.HandleFunc("GET /s/{token}", s.sharedInstallPage)
+	s.mux.HandleFunc("GET /s/{token}/download", s.sharedDownload)
 	s.mux.HandleFunc("GET /", s.home)
 }
 
@@ -691,6 +698,256 @@ func (s *Server) downloadSkill(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="skill.zip"`)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(archive.Bytes())
+}
+
+func (s *Server) shareList(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	links, err := s.store.ListShareLinks(r.Context(), detail.ID)
+	if err != nil {
+		http.Error(w, "无法读取分享链接", http.StatusInternalServerError)
+		return
+	}
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, shareListDocument(session.csrfToken, detail, links, ""))
+}
+
+func (s *Server) createShare(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	version, err := parseInt(r.PostForm.Get("version"))
+	if err != nil || version < 1 {
+		http.Error(w, "请选择要分享的版本", http.StatusBadRequest)
+		return
+	}
+	if _, err := s.store.GetSkillVersion(r.Context(), detail.ID, version); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	lifetime, err := shareLifetime(r.PostForm.Get("expires_in"))
+	if err != nil {
+		http.Error(w, "分享有效期必须在 1 到 90 天之间", http.StatusBadRequest)
+		return
+	}
+	token, err := randomToken()
+	if err != nil {
+		http.Error(w, "无法创建分享链接", http.StatusInternalServerError)
+		return
+	}
+	now := s.sessions.now().UTC()
+	expiresAt := now.Add(lifetime)
+	id, err := randomShareID()
+	if err != nil {
+		http.Error(w, "无法创建分享链接", http.StatusInternalServerError)
+		return
+	}
+	tokenHash := sha256HexString(token)
+	if _, err := s.store.CreateShareLink(r.Context(), id, detail.ID, version, tokenHash, now.Format(time.RFC3339Nano), expiresAt.Format(time.RFC3339Nano)); err != nil {
+		http.Error(w, "无法创建分享链接", http.StatusInternalServerError)
+		return
+	}
+	base := s.publicBaseURL()
+	if base == "" {
+		base = requestPublicBase(r)
+	}
+	capability := base + "/s/" + token
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, shareListDocument(sessionFrom(r, s).csrfToken, detail, mustShareLinks(s, r.Context(), detail.ID), capability))
+}
+
+func (s *Server) revokeShare(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	id := r.PostForm.Get("share_id")
+	if id == "" {
+		http.Error(w, "无效的分享链接", http.StatusBadRequest)
+		return
+	}
+	if err := s.store.RevokeShareLink(r.Context(), detail.ID, id, s.sessions.now().UTC().Format(time.RFC3339Nano)); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "无法撤销分享链接", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/skills/"+detail.ID+"/shares", http.StatusSeeOther)
+}
+
+func (s *Server) sharedInstallPage(w http.ResponseWriter, r *http.Request) {
+	snapshot, ok := s.sharedSnapshot(w, r)
+	if !ok {
+		return
+	}
+	archive, err := buildShareArchive(snapshot)
+	if err != nil {
+		http.Error(w, "无法生成下载包", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive")
+	_, _ = io.WriteString(w, sharedInstallDocument(r, snapshot, archive, s.publicBaseURL()))
+}
+
+func shareListDocument(csrfToken string, detail store.SkillDetail, links []store.ShareLink, capability string) string {
+	var items strings.Builder
+	for _, link := range links {
+		status := "有效至 " + link.ExpiresAt
+		if link.RevokedAt != "" {
+			status = "已撤销"
+		}
+		items.WriteString(`<li>v` + fmt.Sprint(link.Version) + ` — ` + escapeHTML(status) +
+			` <form method="post" action="/skills/` + escapeHTML(detail.ID) + `/shares/revoke"><input type="hidden" name="_csrf" value="` + escapeHTML(csrfToken) +
+			`"><input type="hidden" name="share_id" value="` + escapeHTML(link.ID) + `"><button type="submit">撤销</button></form></li>`)
+	}
+	created := ""
+	if capability != "" {
+		created = `<p role="status">新分享链接（只显示一次）：<a href="` + escapeHTML(capability) + `">` + escapeHTML(capability) + `</a></p>`
+	}
+	return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>分享 · ` + escapeHTML(detail.Name) +
+		`</title><h1>分享 ` + escapeHTML(detail.Name) + `</h1><p><a href="/skills/` + escapeHTML(detail.ID) + `">返回详情</a></p>` +
+		`<form method="post" action="/skills/` + escapeHTML(detail.ID) + `/shares"><input type="hidden" name="_csrf" value="` + escapeHTML(csrfToken) +
+		`"><label>固定版本 <input name="version" value="` + fmt.Sprint(detail.Version) + `"></label><label>有效期（天）<input name="expires_in" placeholder="7d"></label><button type="submit">创建只读链接</button></form>` +
+		created + `<ul>` + items.String() + `</ul></html>`
+}
+
+func sharedInstallDocument(r *http.Request, snapshot store.SharedSnapshot, archive []byte, publicBase string) string {
+	sum := sha256.Sum256(archive)
+	var files strings.Builder
+	for _, file := range snapshot.Files {
+		files.WriteString(`<li>` + escapeHTML(file.Path) + `</li>`)
+	}
+	downloadURL := "/s/" + escapeHTML(r.PathValue("token")) + "/download"
+	if publicBase != "" {
+		downloadURL = strings.TrimRight(publicBase, "/") + downloadURL
+	}
+	return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow,noarchive"><title>` +
+		escapeHTML(snapshot.Name) + ` · 安装</title></head><body><h1>` + escapeHTML(snapshot.Name) + `</h1><p>` + escapeHTML(snapshot.Summary) +
+		`</p><dl><dt>版本</dt><dd>v` + fmt.Sprint(snapshot.Link.Version) + `</dd><dt>ZIP SHA-256</dt><dd>` + hex.EncodeToString(sum[:]) +
+		`</dd></dl><article>` + renderSafeMarkdown(snapshot.Markdown) + `</article><h2>文件清单</h2><ul>` + files.String() + `</ul><p>安装：下载 ZIP 并解压到支持本地 Skill 的工具目录。</p>` +
+		`<a href="` + downloadURL + `" download>下载完整 ZIP</a><p>application/zip</p></body></html>`
+}
+
+func (s *Server) sharedDownload(w http.ResponseWriter, r *http.Request) {
+	snapshot, ok := s.sharedSnapshot(w, r)
+	if !ok {
+		return
+	}
+	archive, err := buildShareArchive(snapshot)
+	if err != nil {
+		http.Error(w, "无法生成下载包", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="skill.zip"`)
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(archive)
+}
+
+func (s *Server) sharedSnapshot(w http.ResponseWriter, r *http.Request) (store.SharedSnapshot, bool) {
+	token := r.PathValue("token")
+	if token == "" || len(token) > 256 {
+		http.NotFound(w, r)
+		return store.SharedSnapshot{}, false
+	}
+	snapshot, err := s.store.GetShareByTokenHash(r.Context(), sha256HexString(token))
+	if err != nil {
+		http.NotFound(w, r)
+		return store.SharedSnapshot{}, false
+	}
+	expires, err := time.Parse(time.RFC3339Nano, snapshot.Link.ExpiresAt)
+	if err != nil || !s.sessions.now().Before(expires) || snapshot.Link.RevokedAt != "" {
+		http.NotFound(w, r)
+		return store.SharedSnapshot{}, false
+	}
+	return snapshot, true
+}
+
+func (s *Server) publicBaseURL() string {
+	if s.config.PublicBaseURL != nil {
+		return strings.TrimRight(s.config.PublicBaseURL.String(), "/")
+	}
+	return ""
+}
+
+func sessionFrom(r *http.Request, s *Server) sessionState {
+	session, _ := s.authenticated(r)
+	return session
+}
+
+func requestPublicBase(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+func mustShareLinks(s *Server, ctx context.Context, skillID string) []store.ShareLink {
+	links, _ := s.store.ListShareLinks(ctx, skillID)
+	return links
+}
+
+func shareLifetime(raw string) (time.Duration, error) {
+	if raw == "" {
+		return 7 * 24 * time.Hour, nil
+	}
+	if strings.HasSuffix(raw, "d") {
+		var days int
+		if _, err := fmt.Sscanf(raw, "%dd", &days); err != nil || days < 1 || days > 90 || fmt.Sprintf("%dd", days) != raw {
+			return 0, errors.New("invalid share lifetime")
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
+	}
+	duration, err := time.ParseDuration(raw)
+	if err != nil || duration < time.Second || duration > 90*24*time.Hour {
+		return 0, errors.New("invalid share lifetime")
+	}
+	return duration, nil
+}
+
+func randomShareID() (string, error) {
+	id, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func sha256HexString(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return fmt.Sprintf("%x", sum[:])
+}
+
+func buildShareArchive(snapshot store.SharedSnapshot) ([]byte, error) {
+	var buffer bytes.Buffer
+	writer := zip.NewWriter(&buffer)
+	directory := "skill-" + snapshot.Link.SkillID
+	for _, file := range snapshot.Files {
+		header := &zip.FileHeader{Name: directory + "/" + file.Path, Method: zip.Deflate}
+		header.SetMode(fileMode(file.Mode))
+		entry, err := writer.CreateHeader(header)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := entry.Write(file.Data); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	return buffer.Bytes(), nil
 }
 
 func (s *Server) organizePage(w http.ResponseWriter, r *http.Request) {
