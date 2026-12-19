@@ -124,6 +124,7 @@ var migrations = []string{
 	`ALTER TABLE skill_files ADD COLUMN mode INTEGER NOT NULL DEFAULT 420;`,
 	`ALTER TABLE skill_versions ADD COLUMN original_source TEXT NOT NULL DEFAULT 'web';`,
 	`ALTER TABLE skill_versions ADD COLUMN restored_from INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE skills ADD COLUMN archived_at TEXT;`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -243,6 +244,7 @@ type Skill struct {
 	Version   int
 	Revision  int
 	Source    string
+	Archived  bool
 }
 
 type SkillDetail struct {
@@ -425,6 +427,13 @@ func (s *Store) ImportSkill(ctx context.Context, input ImportedSkill) (Skill, er
 	version := 1
 	if input.ExistingID != "" {
 		id = input.ExistingID
+		var archivedAt sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT archived_at FROM skills WHERE id = ?`, id).Scan(&archivedAt); err != nil {
+			return Skill{}, err
+		}
+		if archivedAt.Valid {
+			return Skill{}, sql.ErrNoRows
+		}
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(number), 0) + 1 FROM skill_versions WHERE skill_id = ?`, id).Scan(&version); err != nil {
 			return Skill{}, err
 		}
@@ -462,11 +471,20 @@ func (s *Store) ImportSkill(ctx context.Context, input ImportedSkill) (Skill, er
 }
 
 func (s *Store) ListSkills(ctx context.Context) ([]Skill, error) {
+	return s.listSkills(ctx, false)
+}
+
+func (s *Store) ListArchivedSkills(ctx context.Context) ([]Skill, error) {
+	return s.listSkills(ctx, true)
+}
+
+func (s *Store) listSkills(ctx context.Context, archived bool) ([]Skill, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source
+		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source, k.archived_at IS NOT NULL
 		FROM skills k JOIN skill_versions v ON v.skill_id = k.id
 		WHERE v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)
-		ORDER BY k.created_at, k.id`)
+		AND (k.archived_at IS NOT NULL) = ?
+		ORDER BY k.created_at, k.id`, archived)
 	if err != nil {
 		return nil, err
 	}
@@ -474,7 +492,7 @@ func (s *Store) ListSkills(ctx context.Context) ([]Skill, error) {
 	var skills []Skill
 	for rows.Next() {
 		var skill Skill
-		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CreatedAt, &skill.Version, &skill.Revision, &skill.Source); err != nil {
+		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CreatedAt, &skill.Version, &skill.Revision, &skill.Source, &skill.Archived); err != nil {
 			return nil, err
 		}
 		skills = append(skills, skill)
@@ -482,8 +500,75 @@ func (s *Store) ListSkills(ctx context.Context) ([]Skill, error) {
 	return skills, rows.Err()
 }
 
+func (s *Store) ArchiveSkill(ctx context.Context, id string, expectedRevision int) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var revision int
+	var archivedAt sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT revision, archived_at FROM skills WHERE id = ?`, id).Scan(&revision, &archivedAt); err != nil {
+		return err
+	}
+	if revision != expectedRevision {
+		return ErrVersionConflict
+	}
+	if archivedAt.Valid {
+		return sql.ErrNoRows
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE skills SET archived_at = ?, revision = revision + 1 WHERE id = ?`, time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UnarchiveSkill(ctx context.Context, id string, expectedRevision int) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var revision int
+	var archivedAt sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT revision, archived_at FROM skills WHERE id = ?`, id).Scan(&revision, &archivedAt); err != nil {
+		return err
+	}
+	if revision != expectedRevision {
+		return ErrVersionConflict
+	}
+	if !archivedAt.Valid {
+		return sql.ErrNoRows
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE skills SET archived_at = NULL, revision = revision + 1 WHERE id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) DeleteArchivedSkill(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var archivedAt sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT archived_at FROM skills WHERE id = ?`, id).Scan(&archivedAt); err != nil {
+		return err
+	}
+	if !archivedAt.Valid {
+		return ErrSkillNotArchived
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM skills WHERE id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+var ErrSkillNotArchived = errors.New("skill must be archived before permanent deletion")
+
 func (s *Store) FindSkillsByName(ctx context.Context, name string) ([]Skill, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, summary, category, created_at FROM skills WHERE name = ? ORDER BY created_at, id`, name)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, summary, category, created_at FROM skills WHERE name = ? AND archived_at IS NULL ORDER BY created_at, id`, name)
 	if err != nil {
 		return nil, err
 	}
@@ -502,12 +587,27 @@ func (s *Store) FindSkillsByName(ctx context.Context, name string) ([]Skill, err
 func (s *Store) GetSkill(ctx context.Context, id string) (SkillDetail, error) {
 	var detail SkillDetail
 	err := s.db.QueryRowContext(ctx, `
-		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source, f.content
+		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source, k.archived_at IS NOT NULL, f.content
 		FROM skills k
 		JOIN skill_versions v ON v.skill_id = k.id
 		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number AND f.path = 'SKILL.md'
-		WHERE k.id = ? AND v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)`, id,
-	).Scan(&detail.ID, &detail.Name, &detail.Summary, &detail.Category, &detail.CreatedAt, &detail.Version, &detail.Revision, &detail.Source, &detail.SkillMarkdown)
+		WHERE k.id = ? AND k.archived_at IS NULL AND v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)`, id,
+	).Scan(&detail.ID, &detail.Name, &detail.Summary, &detail.Category, &detail.CreatedAt, &detail.Version, &detail.Revision, &detail.Source, &detail.Archived, &detail.SkillMarkdown)
+	if err != nil {
+		return SkillDetail{}, err
+	}
+	return detail, nil
+}
+
+func (s *Store) GetArchivedSkill(ctx context.Context, id string) (SkillDetail, error) {
+	var detail SkillDetail
+	err := s.db.QueryRowContext(ctx, `
+		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source, k.archived_at IS NOT NULL, f.content
+		FROM skills k
+		JOIN skill_versions v ON v.skill_id = k.id
+		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number AND f.path = 'SKILL.md'
+		WHERE k.id = ? AND k.archived_at IS NOT NULL AND v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)`, id,
+	).Scan(&detail.ID, &detail.Name, &detail.Summary, &detail.Category, &detail.CreatedAt, &detail.Version, &detail.Revision, &detail.Source, &detail.Archived, &detail.SkillMarkdown)
 	if err != nil {
 		return SkillDetail{}, err
 	}
@@ -583,8 +683,12 @@ func (s *Store) UpdateSkill(ctx context.Context, id string, expectedVersion, exp
 
 	var currentName, currentSummary, currentCategory string
 	var currentRevision int
-	if err := tx.QueryRowContext(ctx, `SELECT name, summary, category, revision FROM skills WHERE id = ?`, id).Scan(&currentName, &currentSummary, &currentCategory, &currentRevision); err != nil {
+	var archivedAt sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT name, summary, category, revision, archived_at FROM skills WHERE id = ?`, id).Scan(&currentName, &currentSummary, &currentCategory, &currentRevision, &archivedAt); err != nil {
 		return Skill{}, err
+	}
+	if archivedAt.Valid {
+		return Skill{}, sql.ErrNoRows
 	}
 	if currentRevision != expectedRevision {
 		return Skill{}, ErrVersionConflict
@@ -641,8 +745,12 @@ func (s *Store) RestoreSkillVersion(ctx context.Context, id string, sourceVersio
 		return Skill{}, ErrVersionConflict
 	}
 	var expectedStoredRevision int
-	if err := tx.QueryRowContext(ctx, `SELECT revision FROM skills WHERE id = ?`, id).Scan(&expectedStoredRevision); err != nil {
+	var archivedAt sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT revision, archived_at FROM skills WHERE id = ?`, id).Scan(&expectedStoredRevision, &archivedAt); err != nil {
 		return Skill{}, err
+	}
+	if archivedAt.Valid {
+		return Skill{}, sql.ErrNoRows
 	}
 	if expectedStoredRevision != expectedRevision {
 		return Skill{}, ErrVersionConflict

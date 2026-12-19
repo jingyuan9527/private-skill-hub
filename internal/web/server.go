@@ -71,6 +71,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /skills/{id}/edit", s.requirePageSession(s.editSkillPage))
 	s.mux.HandleFunc("POST /skills/{id}/edit", s.requireSkillForm(s.updateSkill))
 	s.mux.HandleFunc("GET /skills/{id}", s.requirePageSession(s.skillDetail))
+	s.mux.HandleFunc("POST /skills/{id}/archive", s.requireCSRF(s.archiveSkill))
+	s.mux.HandleFunc("POST /skills/{id}/delete", s.requireCSRF(s.deleteActiveSkill))
+	s.mux.HandleFunc("GET /archive", s.requirePageSession(s.archiveList))
+	s.mux.HandleFunc("GET /archive/{id}", s.requirePageSession(s.archivedSkill))
+	s.mux.HandleFunc("GET /archive/{id}/delete", s.requirePageSession(s.deleteConfirmPage))
+	s.mux.HandleFunc("POST /archive/{id}/unarchive", s.requireCSRF(s.unarchiveSkill))
+	s.mux.HandleFunc("POST /archive/{id}/delete", s.requireCSRF(s.deleteArchivedSkill))
 	s.mux.HandleFunc("GET /skills/{id}/versions/{number}", s.requirePageSession(s.skillVersion))
 	s.mux.HandleFunc("GET /skills/{id}/versions/{number}/restore", s.requirePageSession(s.restoreSkillPage))
 	s.mux.HandleFunc("POST /skills/{id}/versions/{number}/restore", s.requireRestoreForm(s.restoreSkill))
@@ -353,6 +360,132 @@ func (s *Server) skillDetail(w http.ResponseWriter, r *http.Request) {
 	session, _ := s.authenticated(r)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = io.WriteString(w, skillDetailDocument(session.csrfToken, detail, versions))
+}
+
+func (s *Server) archiveSkill(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	expectedRevision, err := parseInt(r.PostForm.Get("revision"))
+	if err != nil || expectedRevision < 1 {
+		http.Error(w, "缺少当前修订", http.StatusBadRequest)
+		return
+	}
+	if err := s.store.ArchiveSkill(r.Context(), detail.ID, expectedRevision); err != nil {
+		if errors.Is(err, store.ErrVersionConflict) {
+			http.Error(w, "条目已变化，请重新加载后再归档", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "无法归档 Skill", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/archive/"+detail.ID, http.StatusSeeOther)
+}
+
+func (s *Server) archiveList(w http.ResponseWriter, r *http.Request) {
+	session, _ := s.authenticated(r)
+	skills, err := s.store.ListArchivedSkills(r.Context())
+	if err != nil {
+		http.Error(w, "无法读取归档列表", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, archiveListDocument(session.csrfToken, skills))
+}
+
+func (s *Server) archivedSkill(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.store.GetArchivedSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	versions, err := s.store.ListSkillVersions(r.Context(), detail.ID)
+	if err != nil {
+		http.Error(w, "无法读取归档 Skill", http.StatusInternalServerError)
+		return
+	}
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, archivedSkillDocument(session.csrfToken, detail, versions))
+}
+
+func (s *Server) deleteConfirmPage(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.store.GetArchivedSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, deleteConfirmDocument(session.csrfToken, detail))
+}
+
+func (s *Server) unarchiveSkill(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.store.GetArchivedSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	expectedRevision, err := parseInt(r.PostForm.Get("revision"))
+	if err != nil || expectedRevision < 1 {
+		http.Error(w, "缺少当前修订", http.StatusBadRequest)
+		return
+	}
+	if err := s.store.UnarchiveSkill(r.Context(), detail.ID, expectedRevision); err != nil {
+		if errors.Is(err, store.ErrVersionConflict) {
+			http.Error(w, "条目已变化，请重新加载后再恢复", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "无法恢复归档 Skill", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/skills/"+detail.ID, http.StatusSeeOther)
+}
+
+func (s *Server) deleteActiveSkill(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteArchivedSkill(r.Context(), r.PathValue("id")); err != nil {
+		if errors.Is(err, store.ErrSkillNotArchived) {
+			http.Error(w, "必须先归档才能永久删除", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "无法删除 Skill", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) deleteArchivedSkill(w http.ResponseWriter, r *http.Request) {
+	if r.PostForm.Get("confirm") != "DELETE" {
+		http.Error(w, "请明确确认永久删除", http.StatusBadRequest)
+		return
+	}
+	if err := s.store.DeleteArchivedSkill(r.Context(), r.PathValue("id")); err != nil {
+		if errors.Is(err, store.ErrSkillNotArchived) {
+			http.Error(w, "必须先归档才能永久删除", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "无法删除 Skill", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/archive", http.StatusSeeOther)
 }
 
 func (s *Server) skillVersion(w http.ResponseWriter, r *http.Request) {
@@ -686,6 +819,10 @@ func (s *Server) importSelected(w http.ResponseWriter, r *http.Request) {
 		ExistingID: existingID,
 	})
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
 		http.Error(w, "无法保存导入的 Skill", http.StatusBadRequest)
 		return
 	}
@@ -782,6 +919,12 @@ func (s *Server) requireCSRF(next http.HandlerFunc) http.HandlerFunc {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "无法读取请求", http.StatusBadRequest)
+				return
+			}
+		}
 		provided := r.Header.Get("X-CSRF-Token")
 		if subtle.ConstantTimeCompare([]byte(provided), []byte(session.csrfToken)) != 1 {
 			http.Error(w, "跨站请求校验失败", http.StatusForbidden)
@@ -990,7 +1133,7 @@ func managementDocument(csrfToken string, skills []store.Skill) string {
 <meta name="csrf-token" content="` + csrfToken + `">
 <title>私人 Skill 仓库</title>
 <h1>私人 Skill 仓库</h1>
-<nav><a href="/skills/new">新增 Skill</a></nav>
+<nav><a href="/skills/new">新增 Skill</a> <a href="/archive">归档</a></nav>
 <ul>` + list.String() + `</ul>
 </html>`
 }
@@ -1036,9 +1179,68 @@ func skillDetailDocument(csrfToken string, detail store.SkillDetail, versions []
 <a href="/skills/` + escapeHTML(detail.ID) + `/download">下载 ZIP</a>
 <a href="/skills/` + escapeHTML(detail.ID) + `/edit">编辑当前版本</a>
 <a href="/skills/` + escapeHTML(detail.ID) + `/versions/` + fmt.Sprint(detail.Version) + `">查看当前版本</a>
+<form method="post" action="/skills/` + escapeHTML(detail.ID) + `/archive">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+<input type="hidden" name="revision" value="` + fmt.Sprint(detail.Revision) + `">
+<button type="submit">归档</button>
+</form>
 <nav aria-label="版本历史">` + versionHistoryLinks(detail.ID, versions) + `</nav>
 ` + versionCompareForm(detail.ID, versions) + `
 <article>` + renderSafeMarkdown(detail.SkillMarkdown) + `</article>
+</html>`
+}
+
+func archiveListDocument(csrfToken string, skills []store.Skill) string {
+	var list strings.Builder
+	for _, skill := range skills {
+		list.WriteString(`<li><a href="/archive/` + escapeHTML(skill.ID) + `">` + escapeHTML(skill.Name) + `</a></li>`)
+	}
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>归档 — 私人 Skill 仓库</title>
+<p><a href="/">返回列表</a></p>
+<h1>归档</h1>
+<ul>` + list.String() + `</ul>
+</html>`
+}
+
+func archivedSkillDocument(csrfToken string, detail store.SkillDetail, versions []store.SkillVersion) string {
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>` + escapeHTML(detail.Name) + ` — 已归档</title>
+<p><a href="/archive">返回归档列表</a></p>
+<h1>` + escapeHTML(detail.Name) + `</h1>
+<p>此 Skill 已归档；内容仍保留，但不能正常使用。</p>
+<dl><dt>主分类</dt><dd>` + escapeHTML(detail.Category) + `</dd><dt>当前版本</dt><dd>v` + fmt.Sprint(detail.Version) + `</dd></dl>
+<form method="post" action="/archive/` + escapeHTML(detail.ID) + `/unarchive">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+<input type="hidden" name="revision" value="` + fmt.Sprint(detail.Revision) + `">
+<button type="submit">取消归档</button>
+</form>
+<p><a href="/archive/` + escapeHTML(detail.ID) + `/delete">永久删除</a></p>
+<nav aria-label="版本历史">` + versionHistoryLinks(detail.ID, versions) + `</nav>
+<article>` + renderSafeMarkdown(detail.SkillMarkdown) + `</article>
+</html>`
+}
+
+func deleteConfirmDocument(csrfToken string, detail store.SkillDetail) string {
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>确认永久删除</title>
+<p><a href="/archive/` + escapeHTML(detail.ID) + `">返回归档详情</a></p>
+<h1>确认永久删除</h1>
+<p>永久删除 “` + escapeHTML(detail.Name) + `” 会清除全部版本和文件，无法通过取消归档或版本恢复找回。</p>
+<form method="post" action="/archive/` + escapeHTML(detail.ID) + `/delete">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+<input type="hidden" name="confirm" value="DELETE">
+<button type="submit">确认永久删除</button>
+</form>
 </html>`
 }
 
