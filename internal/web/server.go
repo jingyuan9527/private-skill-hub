@@ -26,15 +26,17 @@ const hostSessionCookieName = "__Host-skill-web-session"
 type Server struct {
 	config   config.Config
 	store    *store.Store
+	version  string
 	sessions *sessionStore
 	mux      *http.ServeMux
 }
 
-func New(cfg config.Config, storage *store.Store) *Server {
+func New(cfg config.Config, storage *store.Store, version string) *Server {
 	server := &Server{
-		config: cfg,
-		store:  storage,
-		mux:    http.NewServeMux(),
+		config:  cfg,
+		store:   storage,
+		version: version,
+		mux:     http.NewServeMux(),
 	}
 	server.sessions = &sessionStore{
 		sessions: make(map[[32]byte]sessionState),
@@ -50,6 +52,8 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) routes() {
+	s.mux.HandleFunc("GET /healthz", s.health)
+	s.mux.HandleFunc("GET /version", s.buildVersion)
 	s.mux.HandleFunc("GET /login", s.loginPage)
 	s.mux.HandleFunc("POST /login", s.login)
 	s.mux.HandleFunc("POST /logout", s.requireCSRF(s.logout))
@@ -60,6 +64,24 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /skills/{id}", s.requirePageSession(s.skillDetail))
 	s.mux.HandleFunc("GET /skills/{id}/download", s.requireSession(s.downloadSkill))
 	s.mux.HandleFunc("GET /", s.home)
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.store.Repository(r.Context()); err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"status":"unavailable"}`)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = io.WriteString(w, `{"status":"ok"}`)
+}
+
+func (s *Server) buildVersion(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(struct {
+		Version string `json:"version"`
+	}{Version: s.version})
 }
 
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
@@ -416,12 +438,13 @@ func (s *Server) expiredSessionCookie() *http.Cookie {
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.config.LocalHTTP {
-			if !s.trustedPeer(r.RemoteAddr) {
+			trusted := s.trustedPeer(r.RemoteAddr)
+			if !trusted && !(r.URL.Path == "/healthz" && isLoopbackPeer(r.RemoteAddr)) {
 				http.Error(w, "仅接受受信任反向代理转发", http.StatusForbidden)
 				return
 			}
 			forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-			if forwarded != "https" {
+			if trusted && forwarded != "https" {
 				http.Error(w, "必须通过 HTTPS 入口访问", http.StatusForbidden)
 				return
 			}
@@ -433,6 +456,15 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isLoopbackPeer(remoteAddress string) bool {
+	host, _, err := net.SplitHostPort(remoteAddress)
+	if err != nil {
+		host = remoteAddress
+	}
+	remote, err := netip.ParseAddr(host)
+	return err == nil && remote.Unmap().IsLoopback()
 }
 
 func (s *Server) trustedPeer(remoteAddress string) bool {

@@ -709,6 +709,10 @@ func startApplicationWithEnvironment(t *testing.T, extra []string) *error {
 }
 
 func buildApplication(t *testing.T) string {
+	return buildVersionedApplication(t, "dev")
+}
+
+func buildVersionedApplication(t *testing.T, version string) string {
 	t.Helper()
 	root := repositoryRoot(t)
 	name := "skill-web"
@@ -717,13 +721,59 @@ func buildApplication(t *testing.T) string {
 	}
 	binary := filepath.Join(t.TempDir(), name)
 
-	cmd := exec.Command("go", "build", "-o", binary, "./cmd/skill-web")
+	cmd := exec.Command("go", "build", "-ldflags", "-X main.version="+version, "-o", binary, "./cmd/skill-web")
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "GOTELEMETRY=off")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build application: %v\n%s", err, output)
 	}
 	return binary
+}
+
+func launchBuiltApplication(t *testing.T, binary, accessPassword string) *runningApplication {
+	t.Helper()
+	address := unusedAddress(t)
+	cmd := exec.Command(binary)
+	cmd.Dir = t.TempDir()
+	cmd.Env = environmentWithout(os.Environ(), "SKILLS_ACCESS_PASSWORD")
+	cmd.Env = append(cmd.Env, "SKILLS_LISTEN_ADDR="+address)
+	cmd.Env = append(cmd.Env, "SKILLS_DATA_DIR="+filepath.Join(t.TempDir(), "data"))
+	cmd.Env = append(cmd.Env, "SKILLS_LOCAL_HTTP=1")
+	cmd.Env = append(cmd.Env, "SKILLS_ACCESS_PASSWORD="+accessPassword)
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start application: %v", err)
+	}
+	baseURL := "http://" + address
+	waitForServer(t, baseURL, &output)
+	running := &runningApplication{baseURL: baseURL, address: address, output: &output, command: cmd}
+	t.Cleanup(running.stop)
+	return running
+}
+
+func launchApplicationFromFile(t *testing.T, binary, passwordFile, dataDir string) *runningApplication {
+	t.Helper()
+	address := unusedAddress(t)
+	cmd := exec.Command(binary)
+	cmd.Dir = t.TempDir()
+	cmd.Env = environmentWithout(os.Environ(), "SKILLS_ACCESS_PASSWORD", "SKILLS_ACCESS_PASSWORD_FILE")
+	cmd.Env = append(cmd.Env, "SKILLS_LISTEN_ADDR="+address)
+	cmd.Env = append(cmd.Env, "SKILLS_DATA_DIR="+dataDir)
+	cmd.Env = append(cmd.Env, "SKILLS_LOCAL_HTTP=1")
+	cmd.Env = append(cmd.Env, "SKILLS_ACCESS_PASSWORD_FILE="+passwordFile)
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start application: %v", err)
+	}
+	baseURL := "http://" + address
+	waitForServer(t, baseURL, &output)
+	running := &runningApplication{baseURL: baseURL, address: address, dataDir: dataDir, output: &output, command: cmd}
+	t.Cleanup(running.stop)
+	return running
 }
 
 func repositoryRoot(t *testing.T) string {

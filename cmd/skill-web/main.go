@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,11 +16,44 @@ import (
 	"private-skill-hub/internal/web"
 )
 
+var version = "dev"
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "-healthcheck" {
+		if err := checkHealth(); err != nil {
+			fmt.Fprintf(os.Stderr, "skill-web: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "skill-web: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func checkHealth() error {
+	address := os.Getenv("SKILLS_LISTEN_ADDR")
+	if address == "" {
+		address = "127.0.0.1:8080"
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid SKILLS_LISTEN_ADDR: %w", err)
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	response, err := client.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	if err != nil {
+		return fmt.Errorf("healthcheck request failed: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck status %d", response.StatusCode)
+	}
+	return nil
 }
 
 func run() error {
@@ -38,7 +72,7 @@ func run() error {
 		}
 	}()
 
-	app := web.New(cfg, storage)
+	app := web.New(cfg, storage, version)
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           app.Handler(),
