@@ -56,7 +56,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/repository", s.requireSession(s.repository))
 	s.mux.HandleFunc("PATCH /api/repository", s.requireCSRF(s.updateRepository))
 	s.mux.HandleFunc("GET /skills/new", s.requirePageSession(s.newSkillPage))
-	s.mux.HandleFunc("POST /skills", s.requireCSRF(s.createSkill))
+	s.mux.HandleFunc("POST /skills", s.requireSkillForm(s.createSkill))
 	s.mux.HandleFunc("GET /skills/{id}", s.requirePageSession(s.skillDetail))
 	s.mux.HandleFunc("GET /skills/{id}/download", s.requireSession(s.downloadSkill))
 	s.mux.HandleFunc("GET /", s.home)
@@ -234,18 +234,14 @@ func (s *Server) newSkillPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createSkill(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "无法读取 Skill 内容", http.StatusBadRequest)
-		return
-	}
 	input := store.NewSkill{
-		Name:     strings.TrimSpace(r.PostForm.Get("name")),
-		Summary:  strings.TrimSpace(r.PostForm.Get("summary")),
-		Category: strings.TrimSpace(r.PostForm.Get("category")),
-		Markdown: strings.ReplaceAll(r.PostForm.Get("description"), "\r\n", "\n"),
+		Name:     r.PostForm.Get("name"),
+		Summary:  r.PostForm.Get("summary"),
+		Category: r.PostForm.Get("category"),
+		Markdown: r.PostForm.Get("description"),
 	}
-	if input.Name == "" || input.Summary == "" || len([]rune(input.Name)) > 120 || len([]rune(input.Summary)) > 500 || !store.ValidCategory(input.Category) || strings.TrimSpace(input.Markdown) == "" {
+	input, err := store.ValidateNewSkill(input)
+	if err != nil {
 		http.Error(w, "请填写名称、简介、主分类和 SKILL.md", http.StatusBadRequest)
 		return
 	}
@@ -332,21 +328,55 @@ func (s *Server) requireCSRF(next http.HandlerFunc) http.HandlerFunc {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		provided := r.Header.Get("X-CSRF-Token")
-		if provided == "" && strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
-			r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
-			if err := r.ParseForm(); err != nil {
-				http.Error(w, "无法读取请求", http.StatusBadRequest)
-				return
-			}
-			provided = r.PostForm.Get("_csrf")
+		body, err := readLimitedBody(r.Body, 16<<10)
+		if err != nil {
+			http.Error(w, "请求内容过大", http.StatusRequestEntityTooLarge)
+			return
 		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		provided := r.Header.Get("X-CSRF-Token")
 		if subtle.ConstantTimeCompare([]byte(provided), []byte(session.csrfToken)) != 1 {
 			http.Error(w, "跨站请求校验失败", http.StatusForbidden)
 			return
 		}
 		next(w, r)
 	})
+}
+
+func readLimitedBody(body io.Reader, limit int64) ([]byte, error) {
+	limited := io.LimitReader(body, limit+1)
+	content, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(content)) > limit {
+		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
+	}
+	return content, nil
+}
+
+func (s *Server) requireSkillForm(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		session, ok := s.authenticated(r)
+		if !ok {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "authentication required"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "无法读取 Skill 内容", http.StatusBadRequest)
+			return
+		}
+		provided := r.PostForm.Get("_csrf")
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(session.csrfToken)) != 1 {
+			http.Error(w, "跨站请求校验失败", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) authenticated(r *http.Request) (sessionState, bool) {
@@ -506,7 +536,7 @@ func managementDocument(csrfToken string, skills []store.Skill) string {
 
 func newSkillDocument(csrfToken string) string {
 	var options strings.Builder
-	for _, category := range []string{"开发与工程", "内容与设计", "数据与分析", "文档与办公", "自动化与集成", "研究、学习与写作", "其他"} {
+	for _, category := range store.SkillCategories() {
 		options.WriteString(`<option value="` + escapeHTML(category) + `">` + escapeHTML(category) + `</option>`)
 	}
 	return `<!doctype html>
@@ -586,20 +616,28 @@ func renderSafeMarkdown(markdown string) string {
 
 func inlineSafeMarkdown(line string) string {
 	escaped := escapeHTML(line)
-	parts := strings.Split(escaped, "**")
 	var out strings.Builder
-	for i, part := range parts {
-		if i > 0 {
-			if i%2 == 1 {
-				out.WriteString("<strong>")
-			} else {
-				out.WriteString("</strong>")
-			}
+	for {
+		open := strings.Index(escaped, "**")
+		if open < 0 {
+			out.WriteString(escaped)
+			break
 		}
-		out.WriteString(part)
-	}
-	if len(parts)%2 == 0 {
-		out.WriteString("</strong>")
+		close := strings.Index(escaped[open+2:], "**")
+		if close < 0 {
+			out.WriteString(escaped)
+			break
+		}
+		close += open + 2
+		out.WriteString(escaped[:open])
+		if close == open+2 {
+			out.WriteString("****")
+		} else {
+			out.WriteString("<strong>")
+			out.WriteString(escaped[open+2 : close])
+			out.WriteString("</strong>")
+		}
+		escaped = escaped[close+2:]
 	}
 	return out.String()
 }

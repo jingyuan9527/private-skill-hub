@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -251,22 +252,64 @@ type NewSkill struct {
 	Markdown string
 }
 
-var allowedCategories = map[string]struct{}{
-	"开发与工程":    {},
-	"内容与设计":    {},
-	"数据与分析":    {},
-	"文档与办公":    {},
-	"自动化与集成":   {},
-	"研究、学习与写作": {},
-	"其他":       {},
+const (
+	MaxSkillNameRunes     = 120
+	MaxSkillSummaryRunes  = 500
+	MaxSkillMarkdownBytes = 512 << 10
+)
+
+var ErrInvalidSkill = errors.New("invalid skill")
+
+var skillCategories = []string{
+	"开发与工程",
+	"内容与设计",
+	"数据与分析",
+	"文档与办公",
+	"自动化与集成",
+	"研究、学习与写作",
+	"其他",
+}
+
+func SkillCategories() []string {
+	return append([]string(nil), skillCategories...)
 }
 
 func ValidCategory(category string) bool {
-	_, ok := allowedCategories[category]
-	return ok
+	for _, candidate := range skillCategories {
+		if candidate == category {
+			return true
+		}
+	}
+	return false
+}
+
+func ValidateNewSkill(input NewSkill) (NewSkill, error) {
+	normalized := NewSkill{
+		Name:     strings.TrimSpace(input.Name),
+		Summary:  strings.TrimSpace(input.Summary),
+		Category: strings.TrimSpace(input.Category),
+		Markdown: strings.ReplaceAll(input.Markdown, "\r\n", "\n"),
+	}
+	if normalized.Name == "" || len([]rune(normalized.Name)) > MaxSkillNameRunes {
+		return NewSkill{}, fmt.Errorf("%w: name must contain 1-%d characters", ErrInvalidSkill, MaxSkillNameRunes)
+	}
+	if normalized.Summary == "" || len([]rune(normalized.Summary)) > MaxSkillSummaryRunes {
+		return NewSkill{}, fmt.Errorf("%w: summary must contain 1-%d characters", ErrInvalidSkill, MaxSkillSummaryRunes)
+	}
+	if !ValidCategory(normalized.Category) {
+		return NewSkill{}, fmt.Errorf("%w: category is not available", ErrInvalidSkill)
+	}
+	if strings.TrimSpace(normalized.Markdown) == "" || len(normalized.Markdown) > MaxSkillMarkdownBytes {
+		return NewSkill{}, fmt.Errorf("%w: SKILL.md must contain content and be at most %d bytes", ErrInvalidSkill, MaxSkillMarkdownBytes)
+	}
+	return normalized, nil
 }
 
 func (s *Store) CreateSkill(ctx context.Context, input NewSkill) (Skill, error) {
+	input, err := ValidateNewSkill(input)
+	if err != nil {
+		return Skill{}, err
+	}
 	id, err := randomID()
 	if err != nil {
 		return Skill{}, err

@@ -3,12 +3,17 @@ package tests
 import (
 	"archive/zip"
 	"bytes"
+	"context"
+	"database/sql"
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
 )
 
 func TestCreateFirstSkillAndReadItFromList(t *testing.T) {
@@ -99,6 +104,7 @@ func createSkill(t *testing.T, client *http.Client, baseURL, csrf string, fields
 		t.Fatalf("create skill request: %v", err)
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("X-CSRF-Token", csrf)
 	response, err := client.Do(request)
 	if err != nil {
 		t.Fatalf("POST /skills: %v", err)
@@ -362,5 +368,271 @@ func TestUnknownSkillReturnsNotFound(t *testing.T) {
 		if response.StatusCode != http.StatusNotFound {
 			t.Fatalf("GET %s status = %d, want 404", path, response.StatusCode)
 		}
+	}
+}
+
+func TestLogoutFormKeepsStrictBodyLimit(t *testing.T) {
+	app := launchApplication(t, testAccessPassword, t.TempDir()+"/data")
+	client := httpClient(t)
+	login := postLogin(t, client, app.baseURL, testAccessPassword)
+	loginBody, err := io.ReadAll(login.Body)
+	_ = login.Body.Close()
+	if err != nil {
+		t.Fatalf("read login: %v", err)
+	}
+	csrf := extractCSRFToken(t, loginBody)
+
+	form := url.Values{"_csrf": {csrf}, "padding": {strings.Repeat("x", 20<<10)}}
+	request, err := http.NewRequest(http.MethodPost, app.baseURL+"/logout", strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatalf("create oversized logout form: %v", err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("oversized POST /logout: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized POST /logout status = %d, want 413", response.StatusCode)
+	}
+	stillAuthenticated, err := client.Get(app.baseURL + "/")
+	if err != nil {
+		t.Fatalf("GET / after rejected logout: %v", err)
+	}
+	_ = stillAuthenticated.Body.Close()
+	if stillAuthenticated.StatusCode != http.StatusOK {
+		t.Fatalf("oversized logout changed the session: status = %d, want 200", stillAuthenticated.StatusCode)
+	}
+}
+
+func TestRepositoryFormKeepsStrictBodyLimit(t *testing.T) {
+	app := launchApplication(t, testAccessPassword, t.TempDir()+"/data")
+	client := httpClient(t)
+	login := postLogin(t, client, app.baseURL, testAccessPassword)
+	loginBody, err := io.ReadAll(login.Body)
+	_ = login.Body.Close()
+	if err != nil {
+		t.Fatalf("read login: %v", err)
+	}
+	csrf := extractCSRFToken(t, loginBody)
+
+	form := url.Values{"_csrf": {csrf}}
+	request, err := http.NewRequest(http.MethodPatch, app.baseURL+"/api/repository", strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatalf("create oversized repository form: %v", err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("oversized form PATCH /api/repository: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("repository form without header CSRF status = %d, want 403", response.StatusCode)
+	}
+	unchanged := readRepository(t, client, app.baseURL)
+	if unchanged.DisplayName != "" {
+		t.Fatalf("repository changed through form request: %q", unchanged.DisplayName)
+	}
+
+	oversized := url.Values{"_csrf": {csrf}, "padding": {strings.Repeat("x", 20<<10)}}
+	request, err = http.NewRequest(http.MethodPatch, app.baseURL+"/api/repository", strings.NewReader(oversized.Encode()))
+	if err != nil {
+		t.Fatalf("create oversized repository form: %v", err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("X-CSRF-Token", csrf)
+	response, err = client.Do(request)
+	if err != nil {
+		t.Fatalf("oversized form PATCH /api/repository: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized repository write status = %d, want 413", response.StatusCode)
+	}
+}
+
+func TestMalformedMarkdownCannotBreakTheArticleStructure(t *testing.T) {
+	app := launchApplication(t, testAccessPassword, t.TempDir()+"/data")
+	client := httpClient(t)
+	login := postLogin(t, client, app.baseURL, testAccessPassword)
+	loginBody, _ := io.ReadAll(login.Body)
+	_ = login.Body.Close()
+	csrf := extractCSRFToken(t, loginBody)
+	markdown := "# Heading with **bold**\n\n**unclosed emphasis\n\nstray**markers***\n\n```go\n<p></article><script>bad()</script>\n**still inside the unclosed code fence\n"
+	created := createSkill(t, client, app.baseURL, csrf, map[string]string{
+		"name":        "Malformed Markdown",
+		"summary":     "Must not alter surrounding HTML",
+		"category":    "其他",
+		"description": markdown,
+	})
+	_ = created.Body.Close()
+	if created.StatusCode != http.StatusSeeOther {
+		t.Fatalf("create skill status = %d, want 303", created.StatusCode)
+	}
+	detail, err := client.Get(app.baseURL + created.Header.Get("Location"))
+	if err != nil {
+		t.Fatalf("GET detail: %v", err)
+	}
+	body, _ := io.ReadAll(detail.Body)
+	_ = detail.Body.Close()
+	document := string(body)
+	match := regexp.MustCompile(`(?s)<article>(.*)</article>\s*</html>`).FindStringSubmatch(document)
+	if len(match) != 2 {
+		t.Fatalf("detail has malformed surrounding HTML: %s", document)
+	}
+	fragment := match[1]
+	if strings.Contains(fragment, "</article>") || strings.Contains(fragment, "<script>") {
+		t.Fatalf("malformed Markdown altered the surrounding document: %s", document)
+	}
+	if strings.Contains(fragment, "<strong>unclosed emphasis</strong>") || strings.Contains(fragment, "<strong>still inside the unclosed code fence") {
+		t.Fatalf("malformed Markdown was silently repaired into emphasis: %s", document)
+	}
+	if strings.Contains(fragment, "**still inside the unclosed code fence") == false {
+		t.Fatalf("unclosed code fence content did not remain inert: %s", document)
+	}
+	assertBalancedGeneratedTags(t, fragment)
+}
+
+func assertBalancedGeneratedTags(t *testing.T, fragment string) {
+	t.Helper()
+	tags := regexp.MustCompile(`</?(?:h2|h3|p|strong|pre|code)>`).FindAllString(fragment, -1)
+	stack := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		if !strings.HasPrefix(tag, "</") {
+			stack = append(stack, tag)
+			continue
+		}
+		closing := "</" + strings.TrimPrefix(tag, "</")
+		expectedOpening := "<" + strings.TrimPrefix(closing, "</")
+		if len(stack) == 0 || stack[len(stack)-1] != expectedOpening {
+			t.Fatalf("malformed generated HTML: unexpected %s with stack %v in %s", tag, stack, fragment)
+		}
+		stack = stack[:len(stack)-1]
+	}
+	if len(stack) != 0 {
+		t.Fatalf("malformed generated HTML: unclosed tags %v in %s", stack, fragment)
+	}
+}
+
+func TestFailedSkillFileInsertRollsBackAllSkillRecords(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	initialized := launchApplication(t, testAccessPassword, dataDir)
+	initialized.stop()
+
+	databasePath := filepath.Join(dataDir, "skill-web.db")
+	database, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatalf("open test database: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := database.ExecContext(ctx, `CREATE TRIGGER reject_skill_file_insert
+		BEFORE INSERT ON skill_files
+		BEGIN
+			SELECT RAISE(ABORT, 'forced skill file storage failure');
+		END`); err != nil {
+		_ = database.Close()
+		t.Fatalf("install storage failure: %v", err)
+	}
+	_ = database.Close()
+
+	app := launchApplication(t, testAccessPassword, dataDir)
+	client := httpClient(t)
+	login := postLogin(t, client, app.baseURL, testAccessPassword)
+	loginBody, _ := io.ReadAll(login.Body)
+	_ = login.Body.Close()
+	csrf := extractCSRFToken(t, loginBody)
+	failed := createSkill(t, client, app.baseURL, csrf, map[string]string{
+		"name":        "Rollback skill",
+		"summary":     "Storage must roll back",
+		"category":    "其他",
+		"description": "# Must not remain",
+	})
+	_ = failed.Body.Close()
+	if failed.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("POST /skills with failing file storage status = %d, want 500", failed.StatusCode)
+	}
+	app.stop()
+
+	database, err = sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatalf("reopen test database: %v", err)
+	}
+	for _, table := range []string{"skills", "skill_versions", "skill_files"} {
+		var count int
+		if err := database.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count); err != nil {
+			_ = database.Close()
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if count != 0 {
+			_ = database.Close()
+			t.Fatalf("%s contains %d rows after failed save; want 0", table, count)
+		}
+	}
+	if _, err := database.ExecContext(ctx, `DROP TRIGGER reject_skill_file_insert`); err != nil {
+		_ = database.Close()
+		t.Fatalf("remove storage failure: %v", err)
+	}
+	_ = database.Close()
+
+	retry := launchApplication(t, testAccessPassword, dataDir)
+	retryClient := httpClient(t)
+	login = postLogin(t, retryClient, retry.baseURL, testAccessPassword)
+	_ = login.Body.Close()
+	list, err := retryClient.Get(retry.baseURL + "/")
+	if err != nil {
+		t.Fatalf("GET list after failed save: %v", err)
+	}
+	listBody, _ := io.ReadAll(list.Body)
+	_ = list.Body.Close()
+	if strings.Contains(string(listBody), "Rollback skill") {
+		t.Fatalf("failed save is visible after restart: %s", listBody)
+	}
+}
+
+func TestSkillCategoryAndLengthLimitsAreEnforced(t *testing.T) {
+	app := launchApplication(t, testAccessPassword, t.TempDir()+"/data")
+	client := httpClient(t)
+	login := postLogin(t, client, app.baseURL, testAccessPassword)
+	loginBody, _ := io.ReadAll(login.Body)
+	_ = login.Body.Close()
+	csrf := extractCSRFToken(t, loginBody)
+
+	invalidInputs := []map[string]string{
+		{"name": "Bad category", "summary": "Rejected", "category": "not-a-category", "description": "# No"},
+		{"name": strings.Repeat("名", 121), "summary": "Rejected", "category": "其他", "description": "# No"},
+		{"name": "Bad summary", "summary": strings.Repeat("简", 501), "category": "其他", "description": "# No"},
+		{"name": "Empty description", "summary": "Rejected", "category": "其他", "description": " \n\t "},
+	}
+	for _, input := range invalidInputs {
+		response := createSkill(t, client, app.baseURL, csrf, input)
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid skill input (%q/%d summary runes) status = %d, want 400", input["name"], len([]rune(input["summary"])), response.StatusCode)
+		}
+	}
+
+	list, err := client.Get(app.baseURL + "/")
+	if err != nil {
+		t.Fatalf("GET list: %v", err)
+	}
+	listBody, _ := io.ReadAll(list.Body)
+	_ = list.Body.Close()
+	for _, input := range invalidInputs {
+		if strings.Contains(string(listBody), input["name"]) {
+			t.Fatalf("rejected skill is visible: %q in %s", input["name"], listBody)
+		}
+	}
+
+	valid := createSkill(t, client, app.baseURL, csrf, map[string]string{
+		"name":        strings.Repeat("名", 120),
+		"summary":     strings.Repeat("简", 500),
+		"category":    "研究、学习与写作",
+		"description": "# Boundary accepted",
+	})
+	_ = valid.Body.Close()
+	if valid.StatusCode != http.StatusSeeOther {
+		t.Fatalf("limit-boundary skill status = %d, want 303", valid.StatusCode)
 	}
 }
