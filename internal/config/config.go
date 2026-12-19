@@ -36,6 +36,16 @@ func Load() (Config, error) {
 		SessionLifetime: defaultSessionTTL,
 	}
 
+	if cfg.AccessPassword == "" {
+		if passwordFile := strings.TrimSpace(os.Getenv("SKILLS_ACCESS_PASSWORD_FILE")); passwordFile != "" {
+			loaded, err := os.ReadFile(passwordFile)
+			if err != nil {
+				return Config{}, errors.New("SKILLS_ACCESS_PASSWORD_FILE could not be read")
+			}
+			cfg.AccessPassword = strings.TrimSpace(string(loaded))
+		}
+	}
+
 	if strings.TrimSpace(cfg.AccessPassword) == "" {
 		return Config{}, errors.New("SKILLS_ACCESS_PASSWORD must be configured")
 	}

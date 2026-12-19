@@ -1,0 +1,34 @@
+# syntax=docker/dockerfile:1
+
+FROM golang:1.24-bookworm AS build
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION}" \
+    -o /out/skill-web ./cmd/skill-web
+RUN mkdir -p /out/data && chown 65532:65532 /out/data
+
+FROM scratch
+
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="private-skill-hub" \
+      org.opencontainers.image.version="${VERSION}"
+
+WORKDIR /app
+COPY --from=build /out/skill-web /app/skill-web
+COPY --from=build /etc/passwd /etc/passwd
+COPY --from=build /etc/group /etc/group
+COPY --from=build --chown=65532:65532 /out/data /data
+
+USER 65532:65532
+EXPOSE 8080
+ENV SKILLS_LISTEN_ADDR=0.0.0.0:8080 \
+    SKILLS_DATA_DIR=/data
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["/app/skill-web", "-healthcheck"]
+ENTRYPOINT ["/app/skill-web"]
