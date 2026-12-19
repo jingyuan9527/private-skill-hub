@@ -86,6 +86,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /skills/import", s.requirePageSession(s.importPage))
 	s.mux.HandleFunc("POST /skills/import/scan", s.requireImportForm(s.scanImport))
 	s.mux.HandleFunc("POST /skills/import", s.requireImportForm(s.importSelected))
+	s.mux.HandleFunc("GET /organize", s.requirePageSession(s.organizePage))
+	s.mux.HandleFunc("POST /organize/categories", s.requireCSRF(s.organizeCategoryAction))
+	s.mux.HandleFunc("POST /organize/tags", s.requireCSRF(s.organizeTagAction))
+	s.mux.HandleFunc("POST /skills/{id}/tags", s.requireCSRF(s.setSkillTags))
+	s.mux.HandleFunc("POST /skills/{id}/move", s.requireCSRF(s.moveSkillCategory))
 	s.mux.HandleFunc("GET /", s.home)
 }
 
@@ -166,9 +171,19 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无法读取 Skill 列表", http.StatusInternalServerError)
 		return
 	}
+	categories, err := s.store.Categories(r.Context(), false)
+	if err != nil {
+		http.Error(w, "无法读取分类", http.StatusInternalServerError)
+		return
+	}
+	tags, err := s.store.Tags(r.Context(), false)
+	if err != nil {
+		http.Error(w, "无法读取标签", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, managementDocument(csrfToken, skills))
+	_, _ = io.WriteString(w, managementDocument(csrfToken, skills, categories, tags, "", "", ""))
 }
 
 func (s *Server) clientKey(r *http.Request) string {
@@ -227,12 +242,26 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session, _ := s.authenticated(r)
-	skills, err := s.store.ListSkills(r.Context())
+	skills, err := s.store.SearchSkills(r.Context(), store.SearchFilter{
+		Query:    r.URL.Query().Get("q"),
+		Category: r.URL.Query().Get("category"),
+		Tag:      r.URL.Query().Get("tag"),
+	})
 	if err != nil {
 		http.Error(w, "无法读取 Skill 列表", http.StatusInternalServerError)
 		return
 	}
-	_, _ = io.WriteString(w, managementDocument(session.csrfToken, skills))
+	categories, err := s.store.Categories(r.Context(), false)
+	if err != nil {
+		http.Error(w, "无法读取分类", http.StatusInternalServerError)
+		return
+	}
+	tags, err := s.store.Tags(r.Context(), false)
+	if err != nil {
+		http.Error(w, "无法读取标签", http.StatusInternalServerError)
+		return
+	}
+	_, _ = io.WriteString(w, managementDocument(session.csrfToken, skills, categories, tags, r.URL.Query().Get("q"), r.URL.Query().Get("category"), r.URL.Query().Get("tag")))
 }
 
 func (s *Server) repository(w http.ResponseWriter, r *http.Request) {
@@ -274,8 +303,13 @@ func (s *Server) updateRepository(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) newSkillPage(w http.ResponseWriter, r *http.Request) {
 	session, _ := s.authenticated(r)
+	categories, err := s.store.Categories(r.Context(), false)
+	if err != nil {
+		http.Error(w, "无法读取分类", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, newSkillDocument(session.csrfToken))
+	_, _ = io.WriteString(w, newSkillDocument(session.csrfToken, categories))
 }
 
 func (s *Server) createSkill(w http.ResponseWriter, r *http.Request) {
@@ -292,6 +326,10 @@ func (s *Server) createSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	skill, err := s.store.CreateSkill(r.Context(), input)
 	if err != nil {
+		if errors.Is(err, store.ErrInvalidSkill) {
+			http.Error(w, "请填写名称、简介、主分类和 SKILL.md", http.StatusBadRequest)
+			return
+		}
 		http.Error(w, "无法保存 Skill", http.StatusInternalServerError)
 		return
 	}
@@ -304,9 +342,14 @@ func (s *Server) editSkillPage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	categories, err := s.store.Categories(r.Context(), false)
+	if err != nil {
+		http.Error(w, "无法读取分类", http.StatusInternalServerError)
+		return
+	}
 	session, _ := s.authenticated(r)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, editSkillDocument(session.csrfToken, detail))
+	_, _ = io.WriteString(w, editSkillDocument(session.csrfToken, detail, categories))
 }
 
 func (s *Server) updateSkill(w http.ResponseWriter, r *http.Request) {
@@ -339,6 +382,10 @@ func (s *Server) updateSkill(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if errors.Is(err, store.ErrInvalidSkill) {
+		http.Error(w, "请填写名称、简介、主分类和 SKILL.md", http.StatusBadRequest)
+		return
+	}
 	if err != nil {
 		http.Error(w, "无法保存 Skill 修改", http.StatusInternalServerError)
 		return
@@ -357,9 +404,20 @@ func (s *Server) skillDetail(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无法读取 Skill 版本", http.StatusInternalServerError)
 		return
 	}
+	tags, err := s.store.TagsForSkill(r.Context(), detail.ID)
+	if err != nil {
+		http.Error(w, "无法读取 Skill 标签", http.StatusInternalServerError)
+		return
+	}
+	detail.Tags = tags
+	categories, err := s.store.Categories(r.Context(), false)
+	if err != nil {
+		http.Error(w, "无法读取分类", http.StatusInternalServerError)
+		return
+	}
 	session, _ := s.authenticated(r)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, skillDetailDocument(session.csrfToken, detail, versions))
+	_, _ = io.WriteString(w, skillDetailDocument(session.csrfToken, detail, versions, categories))
 }
 
 func (s *Server) archiveSkill(w http.ResponseWriter, r *http.Request) {
@@ -632,6 +690,148 @@ func (s *Server) downloadSkill(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="skill.zip"`)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(archive.Bytes())
+}
+
+func (s *Server) organizePage(w http.ResponseWriter, r *http.Request) {
+	categories, err := s.store.Categories(r.Context(), true)
+	if err != nil {
+		http.Error(w, "无法读取分类", http.StatusInternalServerError)
+		return
+	}
+	tags, err := s.store.Tags(r.Context(), true)
+	if err != nil {
+		http.Error(w, "无法读取标签", http.StatusInternalServerError)
+		return
+	}
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, organizeDocument(session.csrfToken, categories, tags))
+}
+
+func (s *Server) createCategory(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "无法读取分类", http.StatusBadRequest)
+		return
+	}
+	if _, err := s.store.CreateCategory(r.Context(), r.PostForm.Get("name")); err != nil {
+		http.Error(w, "无法保存分类", http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, "/organize", http.StatusSeeOther)
+}
+
+func (s *Server) organizeCategoryAction(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "无法读取分类", http.StatusBadRequest)
+		return
+	}
+	action := r.PostForm.Get("action")
+	if action == "" && r.PostForm.Get("name") != "" {
+		action = "create"
+	}
+	switch action {
+	case "create":
+		if _, err := s.store.CreateCategory(r.Context(), r.PostForm.Get("name")); err != nil {
+			http.Error(w, "无法保存分类", http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, "/organize", http.StatusSeeOther)
+	case "rename":
+		err := s.store.RenameCategory(r.Context(), r.PostForm.Get("name"), r.PostForm.Get("new_name"))
+		switch {
+		case errors.Is(err, store.ErrEntityNotFound):
+			http.NotFound(w, r)
+		case err != nil:
+			http.Error(w, "无法改名分类", http.StatusBadRequest)
+		default:
+			http.Redirect(w, r, "/organize", http.StatusSeeOther)
+		}
+	case "stop":
+		err := s.store.StopCategory(r.Context(), r.PostForm.Get("name"))
+		switch {
+		case errors.Is(err, store.ErrCategoryInUse):
+			http.Error(w, "仍被有效 Skill 使用的分类不能停用", http.StatusConflict)
+		case errors.Is(err, store.ErrEntityNotFound):
+			http.NotFound(w, r)
+		case err != nil:
+			http.Error(w, "无法停用分类", http.StatusInternalServerError)
+		default:
+			http.Redirect(w, r, "/organize", http.StatusSeeOther)
+		}
+	default:
+		http.Error(w, "未知分类操作", http.StatusBadRequest)
+	}
+}
+
+func (s *Server) organizeTagAction(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "无法读取标签", http.StatusBadRequest)
+		return
+	}
+	switch r.PostForm.Get("action") {
+	case "create":
+		if _, err := s.store.CreateTag(r.Context(), r.PostForm.Get("name")); err != nil {
+			http.Error(w, "无法保存标签", http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, "/organize", http.StatusSeeOther)
+	case "stop":
+		err := s.store.StopTag(r.Context(), r.PostForm.Get("name"))
+		switch {
+		case errors.Is(err, store.ErrCategoryInUse):
+			http.Error(w, "仍被有效 Skill 使用的标签不能停用", http.StatusConflict)
+		case errors.Is(err, store.ErrEntityNotFound):
+			http.NotFound(w, r)
+		case err != nil:
+			http.Error(w, "无法停用标签", http.StatusInternalServerError)
+		default:
+			http.Redirect(w, r, "/organize", http.StatusSeeOther)
+		}
+	default:
+		http.Error(w, "未知标签操作", http.StatusBadRequest)
+	}
+}
+
+func (s *Server) setSkillTags(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "无法读取标签", http.StatusBadRequest)
+		return
+	}
+	raw := r.PostForm["tags"]
+	var names []string
+	for _, value := range raw {
+		names = append(names, strings.Split(value, ",")...)
+	}
+	if err := s.store.SetSkillTags(r.Context(), r.PathValue("id"), names); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "无法保存标签", http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, "/skills/"+r.PathValue("id"), http.StatusSeeOther)
+}
+
+func (s *Server) moveSkillCategory(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "无法读取分类", http.StatusBadRequest)
+		return
+	}
+	if err := s.store.MoveSkillCategory(r.Context(), r.PathValue("id"), r.PostForm.Get("category")); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "无法调整分类", http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, "/skills/"+r.PathValue("id"), http.StatusSeeOther)
 }
 
 func fileMode(value uint32) os.FileMode {
@@ -1122,10 +1322,38 @@ func (s *sessionStore) removeExpiredLocked() {
 	}
 }
 
-func managementDocument(csrfToken string, skills []store.Skill) string {
+func managementDocument(csrfToken string, skills []store.Skill, categories []store.Category, tags []store.Tag, query, selectedCategory, selectedTag string) string {
 	var list strings.Builder
 	for _, skill := range skills {
-		list.WriteString(`<li><a href="/skills/` + skill.ID + `">` + escapeHTML(skill.Name) + `</a> — ` + escapeHTML(skill.Category) + `</li>`)
+		tagLabel := ""
+		if len(skill.Tags) > 0 {
+			tagLabel = ` [` + escapeHTML(strings.Join(skill.Tags, ", ")) + `]`
+		}
+		list.WriteString(`<li><a href="/skills/` + skill.ID + `">` + escapeHTML(skill.Name) + `</a> — ` + escapeHTML(skill.Category) + tagLabel + `</li>`)
+	}
+	var categoryOptions strings.Builder
+	categoryOptions.WriteString(`<option value="">全部分类</option>`)
+	for _, category := range categories {
+		if !category.Active {
+			continue
+		}
+		selected := ""
+		if category.Name == selectedCategory {
+			selected = " selected"
+		}
+		categoryOptions.WriteString(`<option value="` + escapeHTML(category.Name) + `"` + selected + `>` + escapeHTML(category.Name) + `</option>`)
+	}
+	var tagOptions strings.Builder
+	tagOptions.WriteString(`<option value="">全部标签</option>`)
+	for _, tag := range tags {
+		if !tag.Active {
+			continue
+		}
+		selected := ""
+		if tag.Name == selectedTag {
+			selected = " selected"
+		}
+		tagOptions.WriteString(`<option value="` + escapeHTML(tag.Name) + `"` + selected + `>` + escapeHTML(tag.Name) + `</option>`)
 	}
 	return `<!doctype html>
 <html lang="zh-CN">
@@ -1133,15 +1361,46 @@ func managementDocument(csrfToken string, skills []store.Skill) string {
 <meta name="csrf-token" content="` + csrfToken + `">
 <title>私人 Skill 仓库</title>
 <h1>私人 Skill 仓库</h1>
-<nav><a href="/skills/new">新增 Skill</a> <a href="/archive">归档</a></nav>
+<nav><a href="/skills/new">新增 Skill</a> <a href="/organize">管理分类和标签</a> <a href="/archive">归档</a></nav>
+<form method="get" action="/"><label>搜索 <input name="q" value="` + escapeHTML(query) + `"></label><select name="category">` + categoryOptions.String() + `</select><select name="tag">` + tagOptions.String() + `</select><button type="submit">筛选</button></form>
 <ul>` + list.String() + `</ul>
 </html>`
 }
 
-func newSkillDocument(csrfToken string) string {
+func organizeDocument(csrfToken string, categories []store.Category, tags []store.Tag) string {
+	var categoryItems, tagItems strings.Builder
+	for _, category := range categories {
+		categoryItems.WriteString(`<li>` + escapeHTML(category.Name) + `<form method="post" action="/organize/categories"><input type="hidden" name="_csrf" value="` + csrfToken + `"><input type="hidden" name="action" value="stop"><input type="hidden" name="name" value="` + escapeHTML(category.Name) + `"><button type="submit">停用</button></form></li>`)
+	}
+	for _, tag := range tags {
+		if !tag.Active {
+			continue
+		}
+		tagItems.WriteString(`<li>` + escapeHTML(tag.Name) + `<form method="post" action="/organize/tags"><input type="hidden" name="_csrf" value="` + csrfToken + `"><input type="hidden" name="action" value="stop"><input type="hidden" name="name" value="` + escapeHTML(tag.Name) + `"><button type="submit">停用</button></form></li>`)
+	}
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>分类和标签 — 私人 Skill 仓库</title>
+<p><a href="/">返回列表</a></p>
+<h1>分类和标签</h1>
+<h2>主分类</h2>
+<ul>` + categoryItems.String() + `</ul>
+<form method="post" action="/organize/categories"><input type="hidden" name="_csrf" value="` + csrfToken + `"><label>新分类 <input name="name" required maxlength="80"></label><button type="submit">新增分类</button></form>
+<h2>标签</h2>
+<ul>` + tagItems.String() + `</ul>
+<form method="post" action="/organize/tags"><input type="hidden" name="_csrf" value="` + csrfToken + `"><label>新标签 <input name="name" required maxlength="80"></label><button type="submit" name="action" value="create">新增标签</button></form>
+</html>`
+}
+
+func newSkillDocument(csrfToken string, categories []store.Category) string {
 	var options strings.Builder
-	for _, category := range store.SkillCategories() {
-		options.WriteString(`<option value="` + escapeHTML(category) + `">` + escapeHTML(category) + `</option>`)
+	for _, category := range categories {
+		if !category.Active {
+			continue
+		}
+		options.WriteString(`<option value="` + escapeHTML(category.Name) + `">` + escapeHTML(category.Name) + `</option>`)
 	}
 	return `<!doctype html>
 <html lang="zh-CN">
@@ -1160,12 +1419,23 @@ func newSkillDocument(csrfToken string) string {
 </html>`
 }
 
-func skillDetailDocument(csrfToken string, detail store.SkillDetail, versions []store.SkillVersion) string {
+func skillDetailDocument(csrfToken string, detail store.SkillDetail, versions []store.SkillVersion, categories []store.Category) string {
 	source := detail.Source
 	if source == "web" {
 		source = "网页创建"
 	} else if strings.HasPrefix(source, "restored:") {
 		source = "恢复自 v" + strings.TrimPrefix(source, "restored:")
+	}
+	var categoryOptions strings.Builder
+	for _, category := range categories {
+		if !category.Active {
+			continue
+		}
+		selected := ""
+		if category.Name == detail.Category {
+			selected = " selected"
+		}
+		categoryOptions.WriteString(`<option value="` + escapeHTML(category.Name) + `"` + selected + `>` + escapeHTML(category.Name) + `</option>`)
 	}
 	return `<!doctype html>
 <html lang="zh-CN">
@@ -1175,10 +1445,12 @@ func skillDetailDocument(csrfToken string, detail store.SkillDetail, versions []
 <p><a href="/">返回列表</a></p>
 <h1>` + escapeHTML(detail.Name) + `</h1>
 <p>` + escapeHTML(detail.Summary) + `</p>
-<dl><dt>主分类</dt><dd>` + escapeHTML(detail.Category) + `</dd><dt>当前版本</dt><dd>v` + fmt.Sprint(detail.Version) + `</dd><dt>创建方式</dt><dd>` + escapeHTML(source) + `</dd></dl>
+<dl><dt>主分类</dt><dd>` + escapeHTML(detail.Category) + `</dd><dt>标签</dt><dd>` + escapeHTML(strings.Join(detail.Tags, ", ")) + `</dd><dt>当前版本</dt><dd>v` + fmt.Sprint(detail.Version) + `</dd><dt>创建方式</dt><dd>` + escapeHTML(source) + `</dd></dl>
 <a href="/skills/` + escapeHTML(detail.ID) + `/download">下载 ZIP</a>
 <a href="/skills/` + escapeHTML(detail.ID) + `/edit">编辑当前版本</a>
 <a href="/skills/` + escapeHTML(detail.ID) + `/versions/` + fmt.Sprint(detail.Version) + `">查看当前版本</a>
+<form method="post" action="/skills/` + escapeHTML(detail.ID) + `/tags"><input type="hidden" name="_csrf" value="` + csrfToken + `"><label>标签（逗号分隔）<input name="tags" value="` + escapeHTML(strings.Join(detail.Tags, ", ")) + `"></label><button type="submit">保存标签</button></form>
+<form method="post" action="/skills/` + escapeHTML(detail.ID) + `/move"><input type="hidden" name="_csrf" value="` + csrfToken + `"><label>调整主分类 <select name="category">` + categoryOptions.String() + `</select></label><button type="submit">保存归类</button></form>
 <form method="post" action="/skills/` + escapeHTML(detail.ID) + `/archive">
 <input type="hidden" name="_csrf" value="` + csrfToken + `">
 <input type="hidden" name="revision" value="` + fmt.Sprint(detail.Revision) + `">
@@ -1263,14 +1535,17 @@ func versionHistoryLinks(skillID string, versions []store.SkillVersion) string {
 	return links.String()
 }
 
-func editSkillDocument(csrfToken string, detail store.SkillDetail) string {
+func editSkillDocument(csrfToken string, detail store.SkillDetail, categories []store.Category) string {
 	var options strings.Builder
-	for _, category := range store.SkillCategories() {
+	for _, category := range categories {
+		if !category.Active {
+			continue
+		}
 		selected := ""
-		if category == detail.Category {
+		if category.Name == detail.Category {
 			selected = " selected"
 		}
-		options.WriteString(`<option value="` + escapeHTML(category) + `"` + selected + `>` + escapeHTML(category) + `</option>`)
+		options.WriteString(`<option value="` + escapeHTML(category.Name) + `"` + selected + `>` + escapeHTML(category.Name) + `</option>`)
 	}
 	return `<!doctype html>
 <html lang="zh-CN">
