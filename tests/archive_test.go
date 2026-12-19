@@ -280,6 +280,26 @@ func TestPermanentDeleteRemovesHistoryAndFilesAcrossRestart(t *testing.T) {
 	if deleted.StatusCode != http.StatusSeeOther {
 		t.Fatalf("delete status = %d, want 303", deleted.StatusCode)
 	}
+	database, err := sql.Open("sqlite", filepath.Join(dataDir, "skill-web.db"))
+	if err != nil {
+		t.Fatalf("open database after delete: %v", err)
+	}
+	for _, query := range []string{
+		`SELECT COUNT(*) FROM skills WHERE id = ?`,
+		`SELECT COUNT(*) FROM skill_versions WHERE skill_id = ?`,
+		`SELECT COUNT(*) FROM skill_files WHERE skill_id = ?`,
+	} {
+		var count int
+		if err := database.QueryRowContext(context.Background(), query, skillID).Scan(&count); err != nil {
+			_ = database.Close()
+			t.Fatalf("count deleted records with %q: %v", query, err)
+		}
+		if count != 0 {
+			_ = database.Close()
+			t.Fatalf("deleted skill left %d rows for %q", count, query)
+		}
+	}
+	_ = database.Close()
 	app.stop()
 
 	restarted := launchApplication(t, testAccessPassword, dataDir)
