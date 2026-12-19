@@ -7,6 +7,7 @@ LEGACY_REV="${LEGACY_REV:-09c2e48}"
 LEGACY_IMAGE="${2:-private-skill-hub:upgrade-legacy}"
 PASSWORD="image-upgrade-test-password"
 SKILL_NAME="Legacy image upgrade Skill"
+RUN_AS_USER="$(id -u):$(id -g)"
 
 WORK="$(mktemp -d)"
 CONTAINERS=()
@@ -45,13 +46,15 @@ PY
 run_app() {
   local image="$1" name="$2" data="$3" port="$4"
   mkdir -p "$data"
-  # The scratch image runs as UID 65532 and the application enforces mode 0700
-  # on its data directory. Match the host ownership of this disposable mount so
-  # that the runtime user can both create files and chmod its own directory.
-  chown -R 65532:65532 "$data"
+  # The image declares a non-root USER, but a bind mount owned by another UID
+  # cannot be chmod'ed by the container runtime user. Keep the production
+  # non-root check in the CI smoke step; for this disposable host-mounted
+  # upgrade fixture use the runner's UID/GID so the application can own and
+  # chmod its data directory while this fixture can inspect and mutate files
+  # directly from the runner.
   chmod 0700 "$data"
   CONTAINERS+=("$name")
-  docker run --detach --name "$name" --read-only \
+  docker run --detach --name "$name" --read-only --user "$RUN_AS_USER" \
     --tmpfs /tmp:rw,noexec,nosuid,size=16m \
     --volume "$data:/data" \
     --publish "127.0.0.1:${port}:8080" \
@@ -152,6 +155,7 @@ stop_app "upgrade-current-$$"
 echo "== Legacy image refuses an upgraded volume =="
 set +e
 legacy_output=$(timeout 15 docker run --rm --read-only \
+  --user "$RUN_AS_USER" \
   --volume "$successful_data:/data" \
   -e "SKILLS_ACCESS_PASSWORD=$PASSWORD" \
   -e SKILLS_LOCAL_HTTP=1 \
@@ -197,6 +201,7 @@ PY
 failed_port="$(free_port)"
 set +e
 failed_output=$(timeout 15 docker run --rm --read-only \
+  --user "$RUN_AS_USER" \
   --tmpfs /tmp:rw,noexec,nosuid,size=16m \
   --volume "$failed_data:/data" \
   --publish "127.0.0.1:${failed_port}:8080" \
