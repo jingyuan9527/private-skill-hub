@@ -14,6 +14,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"private-skill-hub/internal/backup"
 )
 
 const databaseFilename = "skill-web.db"
@@ -832,6 +834,10 @@ func (s *Store) DeleteArchivedSkill(ctx context.Context, id string) error {
 
 var ErrSkillNotArchived = errors.New("skill must be archived before permanent deletion")
 
+func SchemaVersion() int {
+	return len(migrations)
+}
+
 func (s *Store) GetSkill(ctx context.Context, id string) (SkillDetail, error) {
 	var detail SkillDetail
 	err := s.db.QueryRowContext(ctx, `
@@ -1455,6 +1461,328 @@ func (s *Store) GetShareByTokenHash(ctx context.Context, tokenHash string) (Shar
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// ExportBackup returns a transactionally consistent snapshot of all persisted
+// user content. Authentication throttles, sessions and share grants are
+// deliberately not part of this snapshot.
+func (s *Store) ExportBackup(ctx context.Context) (backup.Payload, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return backup.Payload{}, fmt.Errorf("begin backup snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	payload := backup.Payload{
+		Format:        backup.Format,
+		FormatVersion: backup.FormatVersion,
+		SchemaVersion: len(migrations),
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339Nano),
+	}
+
+	categories, err := queryBackupCategories(ctx, tx)
+	if err != nil {
+		return backup.Payload{}, err
+	}
+	payload.Categories = categories
+	tags, err := queryBackupTags(ctx, tx)
+	if err != nil {
+		return backup.Payload{}, err
+	}
+	payload.Tags = tags
+	skills, err := queryBackupSkills(ctx, tx)
+	if err != nil {
+		return backup.Payload{}, err
+	}
+	payload.Skills = skills
+	versions, err := queryBackupVersions(ctx, tx)
+	if err != nil {
+		return backup.Payload{}, err
+	}
+	payload.Versions = versions
+	files, err := queryBackupFiles(ctx, tx)
+	if err != nil {
+		return backup.Payload{}, err
+	}
+	payload.Files = files
+	skillTags, err := queryBackupSkillTags(ctx, tx)
+	if err != nil {
+		return backup.Payload{}, err
+	}
+	payload.SkillTags = skillTags
+	return payload, nil
+}
+
+func queryBackupCategories(ctx context.Context, tx *sql.Tx) ([]backup.Category, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, active, created_at FROM categories ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("export categories: %w", err)
+	}
+	defer rows.Close()
+	result := make([]backup.Category, 0)
+	for rows.Next() {
+		var category backup.Category
+		var active int
+		if err := rows.Scan(&category.ID, &category.Name, &active, &category.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan category for backup: %w", err)
+		}
+		category.Active = active == 1
+		result = append(result, category)
+	}
+	return result, rows.Err()
+}
+
+func queryBackupTags(ctx context.Context, tx *sql.Tx) ([]backup.Tag, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, active, created_at FROM tags ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("export tags: %w", err)
+	}
+	defer rows.Close()
+	result := make([]backup.Tag, 0)
+	for rows.Next() {
+		var tag backup.Tag
+		var active int
+		if err := rows.Scan(&tag.ID, &tag.Name, &active, &tag.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan tag for backup: %w", err)
+		}
+		tag.Active = active == 1
+		result = append(result, tag)
+	}
+	return result, rows.Err()
+}
+
+func queryBackupSkills(ctx context.Context, tx *sql.Tx) ([]backup.Skill, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, summary, category, COALESCE(category_id, ''), created_at, revision, COALESCE(archived_at, '') FROM skills ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("export skills: %w", err)
+	}
+	defer rows.Close()
+	result := make([]backup.Skill, 0)
+	for rows.Next() {
+		var skill backup.Skill
+		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CategoryID, &skill.CreatedAt, &skill.Revision, &skill.ArchivedAt); err != nil {
+			return nil, fmt.Errorf("scan skill for backup: %w", err)
+		}
+		result = append(result, skill)
+	}
+	return result, rows.Err()
+}
+
+func queryBackupVersions(ctx context.Context, tx *sql.Tx) ([]backup.Version, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT skill_id, number, created_at, source, content_digest, original_source, restored_from, source_repository_url, source_directory, source_commit, source_url, source_imported_at FROM skill_versions ORDER BY skill_id, number`)
+	if err != nil {
+		return nil, fmt.Errorf("export versions: %w", err)
+	}
+	defer rows.Close()
+	result := make([]backup.Version, 0)
+	for rows.Next() {
+		var version backup.Version
+		if err := rows.Scan(&version.SkillID, &version.Number, &version.CreatedAt, &version.Source, &version.ContentDigest, &version.OriginalSource, &version.RestoredFrom, &version.SourceRepositoryURL, &version.SourceDirectory, &version.SourceCommit, &version.SourceURL, &version.SourceImportedAt); err != nil {
+			return nil, fmt.Errorf("scan version for backup: %w", err)
+		}
+		result = append(result, version)
+	}
+	return result, rows.Err()
+}
+
+func queryBackupFiles(ctx context.Context, tx *sql.Tx) ([]backup.File, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT skill_id, version_number, path, content, mode FROM skill_files ORDER BY skill_id, version_number, path`)
+	if err != nil {
+		return nil, fmt.Errorf("export files: %w", err)
+	}
+	defer rows.Close()
+	result := make([]backup.File, 0)
+	for rows.Next() {
+		var file backup.File
+		if err := rows.Scan(&file.SkillID, &file.Version, &file.Path, &file.Content, &file.Mode); err != nil {
+			return nil, fmt.Errorf("scan file for backup: %w", err)
+		}
+		result = append(result, file)
+	}
+	return result, rows.Err()
+}
+
+func queryBackupSkillTags(ctx context.Context, tx *sql.Tx) ([]backup.SkillTag, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT skill_id, tag_id FROM skill_tags ORDER BY skill_id, tag_id`)
+	if err != nil {
+		return nil, fmt.Errorf("export skill tags: %w", err)
+	}
+	defer rows.Close()
+	result := make([]backup.SkillTag, 0)
+	for rows.Next() {
+		var tag backup.SkillTag
+		if err := rows.Scan(&tag.SkillID, &tag.TagID); err != nil {
+			return nil, fmt.Errorf("scan skill tag for backup: %w", err)
+		}
+		result = append(result, tag)
+	}
+	return result, rows.Err()
+}
+
+// RestoreBackup validates and replaces all user content as one database
+// transaction. Authentication state, login throttles and deployment settings
+// are intentionally outside the backup and stay untouched.
+func (s *Store) RestoreBackup(ctx context.Context, payload backup.Payload) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin backup restore: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := validateBackupPayload(payload); err != nil {
+		return err
+	}
+	for _, table := range []string{"share_links", "skill_tags", "skill_files", "skill_versions", "skills", "tags", "categories"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table); err != nil {
+			return fmt.Errorf("clear %s for restore: %w", table, err)
+		}
+	}
+	for _, category := range payload.Categories {
+		active := 0
+		if category.Active {
+			active = 1
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO categories(id, name, active, created_at) VALUES (?, ?, ?, ?)`,
+			category.ID, category.Name, active, category.CreatedAt); err != nil {
+			return fmt.Errorf("restore category %q: %w", category.Name, err)
+		}
+	}
+	for _, tag := range payload.Tags {
+		active := 0
+		if tag.Active {
+			active = 1
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tags(id, name, active, created_at) VALUES (?, ?, ?, ?)`,
+			tag.ID, tag.Name, active, tag.CreatedAt); err != nil {
+			return fmt.Errorf("restore tag %q: %w", tag.Name, err)
+		}
+	}
+	for _, skill := range payload.Skills {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO skills(id, name, summary, category, category_id, created_at, revision, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			skill.ID, skill.Name, skill.Summary, skill.Category, nullableString(skill.CategoryID), skill.CreatedAt, skill.Revision, nullableString(skill.ArchivedAt)); err != nil {
+			return fmt.Errorf("restore skill %q: %w", skill.Name, err)
+		}
+	}
+	for _, version := range payload.Versions {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO skill_versions(skill_id, number, created_at, source, content_digest, original_source, restored_from, source_repository_url, source_directory, source_commit, source_url, source_imported_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			version.SkillID, version.Number, version.CreatedAt, version.Source, version.ContentDigest,
+			version.OriginalSource, version.RestoredFrom, version.SourceRepositoryURL, version.SourceDirectory,
+			version.SourceCommit, version.SourceURL, version.SourceImportedAt); err != nil {
+			return fmt.Errorf("restore version %s v%d: %w", version.SkillID, version.Number, err)
+		}
+	}
+	for _, file := range payload.Files {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO skill_files(skill_id, version_number, path, content, mode) VALUES (?, ?, ?, ?, ?)`,
+			file.SkillID, file.Version, file.Path, file.Content, file.Mode); err != nil {
+			return fmt.Errorf("restore file %q: %w", file.Path, err)
+		}
+	}
+	for _, relation := range payload.SkillTags {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO skill_tags(skill_id, tag_id) VALUES (?, ?)`, relation.SkillID, relation.TagID); err != nil {
+			return fmt.Errorf("restore skill tag: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit backup restore: %w", err)
+	}
+	return nil
+}
+
+func validateBackupPayload(payload backup.Payload) error {
+	if payload.Format != backup.Format || payload.FormatVersion != backup.FormatVersion || payload.SchemaVersion <= 0 {
+		return fmt.Errorf("invalid backup payload metadata")
+	}
+	if payload.SchemaVersion > len(migrations) {
+		return backup.ErrNewerBackup
+	}
+	categories := make(map[string]struct{}, len(payload.Categories))
+	categoryNames := make(map[string]struct{}, len(payload.Categories))
+	for _, category := range payload.Categories {
+		if category.ID == "" || category.Name == "" || category.CreatedAt == "" {
+			return fmt.Errorf("invalid backup category")
+		}
+		if _, ok := categories[category.ID]; ok {
+			return fmt.Errorf("duplicate backup category id %q", category.ID)
+		}
+		if _, ok := categoryNames[category.Name]; ok {
+			return fmt.Errorf("duplicate backup category name %q", category.Name)
+		}
+		categories[category.ID] = struct{}{}
+		categoryNames[category.Name] = struct{}{}
+	}
+	tags := make(map[string]struct{}, len(payload.Tags))
+	tagNames := make(map[string]struct{}, len(payload.Tags))
+	for _, tag := range payload.Tags {
+		if tag.ID == "" || tag.Name == "" || tag.CreatedAt == "" {
+			return fmt.Errorf("invalid backup tag")
+		}
+		if _, ok := tags[tag.ID]; ok {
+			return fmt.Errorf("duplicate backup tag id %q", tag.ID)
+		}
+		if _, ok := tagNames[tag.Name]; ok {
+			return fmt.Errorf("duplicate backup tag name %q", tag.Name)
+		}
+		tags[tag.ID] = struct{}{}
+		tagNames[tag.Name] = struct{}{}
+	}
+	skills := make(map[string]struct{}, len(payload.Skills))
+	for _, skill := range payload.Skills {
+		if skill.ID == "" || skill.Name == "" || skill.CreatedAt == "" || skill.Revision < 0 {
+			return fmt.Errorf("invalid backup skill")
+		}
+		if _, ok := skills[skill.ID]; ok {
+			return fmt.Errorf("duplicate backup skill id %q", skill.ID)
+		}
+		if skill.CategoryID != "" {
+			if _, ok := categories[skill.CategoryID]; !ok {
+				return fmt.Errorf("backup skill %q refers to unknown category", skill.ID)
+			}
+		}
+		skills[skill.ID] = struct{}{}
+	}
+	versions := make(map[string]struct{}, len(payload.Versions))
+	for _, version := range payload.Versions {
+		if _, ok := skills[version.SkillID]; !ok || version.Number < 1 {
+			return fmt.Errorf("backup version refers to unknown skill or invalid number")
+		}
+		if version.RestoredFrom < 0 {
+			return fmt.Errorf("backup version has invalid restore source")
+		}
+		key := fmt.Sprintf("%s\x00%d", version.SkillID, version.Number)
+		if _, ok := versions[key]; ok {
+			return fmt.Errorf("duplicate backup version %s v%d", version.SkillID, version.Number)
+		}
+		versions[key] = struct{}{}
+	}
+	for _, file := range payload.Files {
+		key := fmt.Sprintf("%s\x00%d", file.SkillID, file.Version)
+		if _, ok := versions[key]; !ok {
+			return fmt.Errorf("backup file refers to unknown version")
+		}
+		if file.Path == "" || strings.HasPrefix(file.Path, "/") || strings.Contains(file.Path, "..") || strings.Contains(file.Path, "\\") {
+			return fmt.Errorf("backup file has invalid path %q", file.Path)
+		}
+	}
+	for _, relation := range payload.SkillTags {
+		if _, ok := skills[relation.SkillID]; !ok {
+			return fmt.Errorf("backup skill tag refers to unknown skill")
+		}
+		if _, ok := tags[relation.TagID]; !ok {
+			return fmt.Errorf("backup skill tag refers to unknown tag")
+		}
+	}
+	return nil
+}
+
+func nullableString(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
 
 func (s *Store) LoginThrottle(ctx context.Context, clientKey string) (LoginThrottle, error) {
