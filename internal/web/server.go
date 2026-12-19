@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"private-skill-hub/internal/config"
+	githubimporter "private-skill-hub/internal/github"
 	"private-skill-hub/internal/importers"
 	"private-skill-hub/internal/store"
 )
@@ -513,6 +514,7 @@ type stagedScan struct {
 	Expires    time.Time
 	Snapshot   importers.Snapshot
 	SourceKind string
+	GitHub     *githubimporter.Source
 }
 
 type scanStore struct {
@@ -543,6 +545,17 @@ func (s *scanStore) get(id string) (stagedScan, bool) {
 		return stagedScan{}, false
 	}
 	return item, true
+}
+
+func (s *scanStore) setGitHub(id string, source githubimporter.Source) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.items[id]
+	if !ok {
+		return
+	}
+	item.GitHub = &source
+	s.items[id] = item
 }
 
 func (s *Server) importPage(w http.ResponseWriter, r *http.Request) {
@@ -581,7 +594,27 @@ func (s *Server) scanImport(w http.ResponseWriter, r *http.Request) {
 	var snapshot importers.Snapshot
 	var kind string
 	var err error
-	if header, _, formErr := r.FormFile("archive"); formErr == nil {
+	var githubSource *githubimporter.Source
+	if rawURL := strings.TrimSpace(r.FormValue("github_url")); rawURL != "" {
+		parsed, parseErr := githubimporter.ParsePublicURL(rawURL)
+		if parseErr != nil {
+			http.Error(w, "请输入公开 GitHub 仓库或目录地址", http.StatusBadRequest)
+			return
+		}
+		client := githubimporter.NewClient(s.config.GitHubAPIBase)
+		scanned, source, scanErr := client.Scan(r.Context(), parsed, limits)
+		if scanErr != nil {
+			status := http.StatusBadGateway
+			if errors.Is(scanErr, importers.ErrTooLarge) || errors.Is(scanErr, importers.ErrUnsafePackage) || errors.Is(scanErr, githubimporter.ErrInvalidURL) {
+				status = http.StatusBadRequest
+			}
+			http.Error(w, "无法从公开 GitHub 扫描: "+scanErr.Error(), status)
+			return
+		}
+		snapshot = scanned
+		githubSource = &source
+		kind = "github"
+	} else if header, _, formErr := r.FormFile("archive"); formErr == nil {
 		defer header.Close()
 		var file *os.File
 		file, err = os.CreateTemp("", "skill-import-*.zip")
@@ -619,6 +652,9 @@ func (s *Server) scanImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scanID := s.scans.put(snapshot, kind)
+	if githubSource != nil {
+		s.scans.setGitHub(scanID, *githubSource)
+	}
 	session, _ := s.authenticated(r)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = io.WriteString(w, importScanDocument(scanID, session.csrfToken, snapshot.Candidates, kind))
@@ -683,13 +719,62 @@ func (s *Server) importSelected(w http.ResponseWriter, r *http.Request) {
 	skill, err := s.store.ImportSkill(r.Context(), store.ImportedSkill{
 		Name: name, Summary: summary, Category: category, Files: files,
 		SourceKind: scan.SourceKind, SourceLabel: selected.Root,
-		ExistingID: existingID,
+		ExistingID:          existingID,
+		SourceRepositoryURL: githubSourceRepositoryURL(scan.GitHub),
+		SourceDirectory:     githubSourceDirectory(scan.GitHub, selected.Root),
+		SourceCommit:        githubSourceCommit(scan.GitHub),
+		SourceURL:           githubSourceURL(scan.GitHub, selected.Root),
+		SourceImportedAt:    githubSourceImportedAt(scan.GitHub),
 	})
 	if err != nil {
 		http.Error(w, "无法保存导入的 Skill", http.StatusBadRequest)
 		return
 	}
 	http.Redirect(w, r, "/skills/"+skill.ID, http.StatusSeeOther)
+}
+
+func githubSourceRepositoryURL(source *githubimporter.Source) string {
+	if source == nil {
+		return ""
+	}
+	return source.RepositoryURL
+}
+
+func githubSourceDirectory(source *githubimporter.Source, root string) string {
+	if source == nil {
+		return ""
+	}
+	if source.Directory == "" {
+		if root == "" {
+			return "."
+		}
+		return root
+	}
+	if root == "" {
+		return source.Directory
+	}
+	return strings.TrimRight(source.Directory, "/") + "/" + root
+}
+
+func githubSourceCommit(source *githubimporter.Source) string {
+	if source == nil || source.Commit == "" {
+		return ""
+	}
+	return source.Commit
+}
+
+func githubSourceURL(source *githubimporter.Source, root string) string {
+	if source == nil {
+		return ""
+	}
+	return source.RepositoryURL + "/tree/" + source.Commit + "/" + githubSourceDirectory(source, root)
+}
+
+func githubSourceImportedAt(source *githubimporter.Source) string {
+	if source == nil {
+		return ""
+	}
+	return source.ImportedAt
 }
 
 func duplicateImportDocument(csrfToken, scanID, candidate, name, summary, category string, matches []store.Skill) string {
@@ -725,6 +810,11 @@ func importPageDocument(csrfToken string, hasDirectoryRoot bool) string {
 <form method="post" action="/skills/import/scan">
 <input type="hidden" name="_csrf" value="` + csrfToken + `">
 ` + directory + `
+</form>
+<form method="post" action="/skills/import/scan">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+<label>公开 GitHub 仓库或目录地址 <input type="url" name="github_url" placeholder="https://github.com/owner/repo/tree/main/skills"></label>
+<button type="submit">扫描 GitHub</button>
 </form>
 </html>`
 }
@@ -1024,6 +1114,14 @@ func skillDetailDocument(csrfToken string, detail store.SkillDetail, versions []
 	} else if strings.HasPrefix(source, "restored:") {
 		source = "恢复自 v" + strings.TrimPrefix(source, "restored:")
 	}
+	provenance := ""
+	if detail.SourceRepositoryURL != "" {
+		provenance = `<dl><dt>来源仓库</dt><dd>` + escapeHTML(detail.SourceRepositoryURL) +
+			`</dd><dt>目录</dt><dd>` + escapeHTML(detail.SourceDirectory) +
+			`</dd><dt>固定提交</dt><dd>` + escapeHTML(detail.SourceCommit) +
+			`</dd><dt>来源地址</dt><dd>` + escapeHTML(detail.SourceURL) +
+			`</dd><dt>导入时间</dt><dd>` + escapeHTML(detail.SourceImportedAt) + `</dd></dl>`
+	}
 	return `<!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
@@ -1033,6 +1131,7 @@ func skillDetailDocument(csrfToken string, detail store.SkillDetail, versions []
 <h1>` + escapeHTML(detail.Name) + `</h1>
 <p>` + escapeHTML(detail.Summary) + `</p>
 <dl><dt>主分类</dt><dd>` + escapeHTML(detail.Category) + `</dd><dt>当前版本</dt><dd>v` + fmt.Sprint(detail.Version) + `</dd><dt>创建方式</dt><dd>` + escapeHTML(source) + `</dd></dl>
+` + provenance + `
 <a href="/skills/` + escapeHTML(detail.ID) + `/download">下载 ZIP</a>
 <a href="/skills/` + escapeHTML(detail.ID) + `/edit">编辑当前版本</a>
 <a href="/skills/` + escapeHTML(detail.ID) + `/versions/` + fmt.Sprint(detail.Version) + `">查看当前版本</a>
@@ -1099,6 +1198,14 @@ func skillVersionDocument(csrfToken string, detail store.SkillDetail, version st
 	} else if source == "web" {
 		source = "网页创建"
 	}
+	provenance := ""
+	if version.SourceRepositoryURL != "" {
+		provenance = `<dl><dt>来源仓库</dt><dd>` + escapeHTML(version.SourceRepositoryURL) +
+			`</dd><dt>目录</dt><dd>` + escapeHTML(version.SourceDirectory) +
+			`</dd><dt>固定提交</dt><dd>` + escapeHTML(version.SourceCommit) +
+			`</dd><dt>来源地址</dt><dd>` + escapeHTML(version.SourceURL) +
+			`</dd><dt>导入时间</dt><dd>` + escapeHTML(version.SourceImportedAt) + `</dd></dl>`
+	}
 	return `<!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
@@ -1107,6 +1214,7 @@ func skillVersionDocument(csrfToken string, detail store.SkillDetail, version st
 <p><a href="/skills/` + escapeHTML(detail.ID) + `">返回详情</a></p>
 <h1>` + escapeHTML(detail.Name) + ` — 版本 v` + fmt.Sprint(version.Number) + `</h1>
 <dl><dt>创建时间</dt><dd>` + escapeHTML(version.CreatedAt) + `</dd><dt>来源</dt><dd>` + escapeHTML(source) + `</dd></dl>
+` + provenance + `
 <p><a href="/skills/` + escapeHTML(detail.ID) + `/versions/` + fmt.Sprint(version.Number) + `/restore">恢复此版本</a></p>
 <article>` + renderSafeMarkdown(version.Markdown) + `</article>
 </html>`

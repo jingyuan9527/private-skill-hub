@@ -124,6 +124,11 @@ var migrations = []string{
 	`ALTER TABLE skill_files ADD COLUMN mode INTEGER NOT NULL DEFAULT 420;`,
 	`ALTER TABLE skill_versions ADD COLUMN original_source TEXT NOT NULL DEFAULT 'web';`,
 	`ALTER TABLE skill_versions ADD COLUMN restored_from INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE skill_versions ADD COLUMN source_repository_url TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE skill_versions ADD COLUMN source_directory TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE skill_versions ADD COLUMN source_commit TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE skill_versions ADD COLUMN source_url TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE skill_versions ADD COLUMN source_imported_at TEXT NOT NULL DEFAULT '';`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -247,16 +252,26 @@ type Skill struct {
 
 type SkillDetail struct {
 	Skill
-	SkillMarkdown string
+	SkillMarkdown       string
+	SourceRepositoryURL string
+	SourceDirectory     string
+	SourceCommit        string
+	SourceURL           string
+	SourceImportedAt    string
 }
 
 type SkillVersion struct {
-	SkillID      string
-	Number       int
-	CreatedAt    string
-	Source       string
-	RestoredFrom int
-	Markdown     string
+	SkillID             string
+	Number              int
+	CreatedAt           string
+	Source              string
+	RestoredFrom        int
+	Markdown            string
+	SourceRepositoryURL string
+	SourceDirectory     string
+	SourceCommit        string
+	SourceURL           string
+	SourceImportedAt    string
 }
 
 type VersionFile struct {
@@ -279,13 +294,18 @@ type PackageFile struct {
 }
 
 type ImportedSkill struct {
-	Name        string
-	Summary     string
-	Category    string
-	Files       []PackageFile
-	SourceKind  string
-	SourceLabel string
-	ExistingID  string
+	Name                string
+	Summary             string
+	Category            string
+	Files               []PackageFile
+	SourceKind          string
+	SourceLabel         string
+	ExistingID          string
+	SourceRepositoryURL string
+	SourceDirectory     string
+	SourceCommit        string
+	SourceURL           string
+	SourceImportedAt    string
 }
 
 const (
@@ -412,6 +432,9 @@ func (s *Store) ImportSkill(ctx context.Context, input ImportedSkill) (Skill, er
 	if input.SourceKind == "" {
 		input.SourceKind = "zip"
 	}
+	if input.SourceKind == "github" && (input.SourceRepositoryURL == "" || strings.TrimSpace(input.SourceDirectory) == "" || input.SourceCommit == "") {
+		return Skill{}, fmt.Errorf("%w: GitHub source provenance is incomplete", ErrInvalidSkill)
+	}
 	id, err := randomID()
 	if err != nil {
 		return Skill{}, err
@@ -447,7 +470,12 @@ func (s *Store) ImportSkill(ctx context.Context, input ImportedSkill) (Skill, er
 		}
 	}
 	digest := sha256Hex(markdown)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO skill_versions(skill_id, number, created_at, source, content_digest, original_source) VALUES (?, ?, ?, ?, ?, ?)`, id, version, now, input.SourceKind, digest, input.SourceLabel); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO skill_versions(skill_id, number, created_at, source, content_digest, original_source,
+			source_repository_url, source_directory, source_commit, source_url, source_imported_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, version, now, input.SourceKind, digest, input.SourceLabel,
+		input.SourceRepositoryURL, input.SourceDirectory, input.SourceCommit, input.SourceURL, input.SourceImportedAt); err != nil {
 		return Skill{}, err
 	}
 	for _, file := range files {
@@ -502,12 +530,14 @@ func (s *Store) FindSkillsByName(ctx context.Context, name string) ([]Skill, err
 func (s *Store) GetSkill(ctx context.Context, id string) (SkillDetail, error) {
 	var detail SkillDetail
 	err := s.db.QueryRowContext(ctx, `
-		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source, f.content
+		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source, f.content,
+			v.source_repository_url, v.source_directory, v.source_commit, v.source_url, v.source_imported_at
 		FROM skills k
 		JOIN skill_versions v ON v.skill_id = k.id
 		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number AND f.path = 'SKILL.md'
 		WHERE k.id = ? AND v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)`, id,
-	).Scan(&detail.ID, &detail.Name, &detail.Summary, &detail.Category, &detail.CreatedAt, &detail.Version, &detail.Revision, &detail.Source, &detail.SkillMarkdown)
+	).Scan(&detail.ID, &detail.Name, &detail.Summary, &detail.Category, &detail.CreatedAt, &detail.Version, &detail.Revision, &detail.Source, &detail.SkillMarkdown,
+		&detail.SourceRepositoryURL, &detail.SourceDirectory, &detail.SourceCommit, &detail.SourceURL, &detail.SourceImportedAt)
 	if err != nil {
 		return SkillDetail{}, err
 	}
@@ -517,11 +547,13 @@ func (s *Store) GetSkill(ctx context.Context, id string) (SkillDetail, error) {
 func (s *Store) GetSkillVersion(ctx context.Context, id string, number int) (SkillVersion, error) {
 	var version SkillVersion
 	err := s.db.QueryRowContext(ctx, `
-		SELECT v.skill_id, v.number, v.created_at, v.source, v.restored_from, f.content
+		SELECT v.skill_id, v.number, v.created_at, v.source, v.restored_from, f.content,
+			v.source_repository_url, v.source_directory, v.source_commit, v.source_url, v.source_imported_at
 		FROM skill_versions v
 		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number
 		WHERE v.skill_id = ? AND v.number = ? AND f.path = 'SKILL.md'`, id, number,
-	).Scan(&version.SkillID, &version.Number, &version.CreatedAt, &version.Source, &version.RestoredFrom, &version.Markdown)
+	).Scan(&version.SkillID, &version.Number, &version.CreatedAt, &version.Source, &version.RestoredFrom, &version.Markdown,
+		&version.SourceRepositoryURL, &version.SourceDirectory, &version.SourceCommit, &version.SourceURL, &version.SourceImportedAt)
 	if err != nil {
 		return SkillVersion{}, err
 	}
@@ -530,7 +562,8 @@ func (s *Store) GetSkillVersion(ctx context.Context, id string, number int) (Ski
 
 func (s *Store) ListSkillVersions(ctx context.Context, id string) ([]SkillVersion, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT v.skill_id, v.number, v.created_at, v.source, v.restored_from, f.content
+		SELECT v.skill_id, v.number, v.created_at, v.source, v.restored_from, f.content,
+			v.source_repository_url, v.source_directory, v.source_commit, v.source_url, v.source_imported_at
 		FROM skill_versions v
 		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number
 		WHERE v.skill_id = ? AND f.path = 'SKILL.md'
@@ -542,7 +575,8 @@ func (s *Store) ListSkillVersions(ctx context.Context, id string) ([]SkillVersio
 	var versions []SkillVersion
 	for rows.Next() {
 		var version SkillVersion
-		if err := rows.Scan(&version.SkillID, &version.Number, &version.CreatedAt, &version.Source, &version.RestoredFrom, &version.Markdown); err != nil {
+		if err := rows.Scan(&version.SkillID, &version.Number, &version.CreatedAt, &version.Source, &version.RestoredFrom, &version.Markdown,
+			&version.SourceRepositoryURL, &version.SourceDirectory, &version.SourceCommit, &version.SourceURL, &version.SourceImportedAt); err != nil {
 			return nil, err
 		}
 		versions = append(versions, version)
