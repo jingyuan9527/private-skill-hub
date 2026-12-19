@@ -81,6 +81,18 @@ func (s *Store) initialize(ctx context.Context) error {
 			return fmt.Errorf("configure database: %w", err)
 		}
 	}
+	current, err := s.currentSchemaVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if current > len(migrations) {
+		return fmt.Errorf("database schema %d is newer than this application supports (%d)", current, len(migrations))
+	}
+	if current > 0 && current < len(migrations) {
+		if err := s.createPreMigrationSnapshot(ctx, current, len(migrations)); err != nil {
+			return fmt.Errorf("create pre-migration snapshot: %w", err)
+		}
+	}
 	if err := s.migrate(ctx); err != nil {
 		return err
 	}
@@ -160,6 +172,26 @@ var migrations = []string{
 		revoked_at TEXT NOT NULL DEFAULT '',
 		FOREIGN KEY (skill_id, version_number) REFERENCES skill_versions(skill_id, number) ON DELETE CASCADE
 	);`,
+	`ALTER TABLE repository ADD COLUMN data_format INTEGER NOT NULL DEFAULT 2;`,
+}
+
+func (s *Store) currentSchemaVersion(ctx context.Context) (int, error) {
+	var exists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`,
+	).Scan(&exists); err != nil {
+		return 0, fmt.Errorf("inspect migration history: %w", err)
+	}
+	if exists == 0 {
+		return 0, nil
+	}
+	var current int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`,
+	).Scan(&current); err != nil {
+		return 0, fmt.Errorf("read migration version: %w", err)
+	}
+	return current, nil
 }
 
 func (s *Store) migrate(ctx context.Context) error {

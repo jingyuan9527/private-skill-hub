@@ -21,7 +21,9 @@ Use `docker compose ps` and `docker inspect --format '{{json .State.Health}}' <c
 
 ## Upgrade and rollback
 
-Change `SKILLS_IMAGE` to a new release tag or digest and run `docker compose up -d`; the named volume stays mounted. Back up that volume before a release that changes the database format. Application-level pre-migration snapshots are delivered by the separate upgrade ticket and do not replace an operator's external backup.
+Change `SKILLS_IMAGE` to a new release tag or digest and run `docker compose up -d`; the named volume stays mounted. Before changing a persistent schema, the application creates a private, verified snapshot of the SQLite database and the complete `files` tree under `internal-snapshots/pre-migration-<from>-to-<to>-<id>/` in the data volume. The snapshot is written and checksummed before migration, and the application does not start listening if the snapshot or migration fails. A successful migration removes nothing; the internal snapshots remain available for diagnosis and are not a substitute for an operator's downloaded external backup.
+
+Do not point an older image at a volume whose database schema is newer than that image supports; startup must fail instead of guessing. To roll back to an older image, restore a paired backup taken by that older version into the data volume through the application's restore flow before starting the older image. The restore flow validates the backup before replacing the live contents, and successful restore keeps the deployment password, repository settings, and login behavior independent of the backup.
 
 ## CI and registry
 
