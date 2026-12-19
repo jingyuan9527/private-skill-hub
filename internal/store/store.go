@@ -129,6 +129,24 @@ var migrations = []string{
 	`ALTER TABLE skill_versions ADD COLUMN source_commit TEXT NOT NULL DEFAULT '';`,
 	`ALTER TABLE skill_versions ADD COLUMN source_url TEXT NOT NULL DEFAULT '';`,
 	`ALTER TABLE skill_versions ADD COLUMN source_imported_at TEXT NOT NULL DEFAULT '';`,
+	`CREATE TABLE categories (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE,
+		active INTEGER NOT NULL DEFAULT 1,
+		created_at TEXT NOT NULL
+	);`,
+	`CREATE TABLE tags (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE,
+		active INTEGER NOT NULL DEFAULT 1,
+		created_at TEXT NOT NULL
+	);`,
+	`CREATE TABLE skill_tags (
+		skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+		tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE RESTRICT,
+		PRIMARY KEY (skill_id, tag_id)
+	);`,
+	`ALTER TABLE skills ADD COLUMN category_id TEXT REFERENCES categories(id);`,
 	`ALTER TABLE skills ADD COLUMN archived_at TEXT;`,
 }
 
@@ -192,8 +210,65 @@ func (s *Store) ensureRepository(ctx context.Context) error {
 			return fmt.Errorf("create repository identity: %w", err)
 		}
 	}
+	if err := s.ensureDefaultCategories(ctx, tx); err != nil {
+		return err
+	}
+	if err := s.backfillCategoryIDs(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit repository initialization: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) backfillCategoryIDs(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, category FROM skills WHERE category_id IS NULL`)
+	if err != nil {
+		return fmt.Errorf("read skills for category migration: %w", err)
+	}
+	type pending struct{ id, category string }
+	var items []pending
+	for rows.Next() {
+		var item pending
+		if err := rows.Scan(&item.id, &item.category); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range items {
+		var categoryID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM categories WHERE name = ?`, item.category).Scan(&categoryID); err != nil {
+			return fmt.Errorf("resolve skill category %q: %w", item.category, err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE skills SET category_id = ? WHERE id = ?`, categoryID, item.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureDefaultCategories(ctx context.Context, tx *sql.Tx) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, name := range skillCategories {
+		var existing int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM categories WHERE name = ?`, name).Scan(&existing); err != nil {
+			return fmt.Errorf("read default category %q: %w", name, err)
+		}
+		if existing != 0 {
+			continue
+		}
+		id, err := randomID()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO categories(id, name, active, created_at) VALUES (?, ?, 1, ?)`, id, name, now); err != nil {
+			return fmt.Errorf("create default category %q: %w", name, err)
+		}
 	}
 	return nil
 }
@@ -249,7 +324,14 @@ type Skill struct {
 	Version   int
 	Revision  int
 	Source    string
+	Tags      []string
 	Archived  bool
+}
+
+type SearchFilter struct {
+	Query    string
+	Category string
+	Tag      string
 }
 
 type SkillDetail struct {
@@ -260,6 +342,18 @@ type SkillDetail struct {
 	SourceCommit        string
 	SourceURL           string
 	SourceImportedAt    string
+}
+
+type Category struct {
+	ID     string
+	Name   string
+	Active bool
+}
+
+type Tag struct {
+	ID     string
+	Name   string
+	Active bool
 }
 
 type SkillVersion struct {
@@ -333,6 +427,18 @@ func SkillCategories() []string {
 }
 
 func ValidCategory(category string) bool {
+	return IsDefaultCategory(category)
+}
+
+func (s *Store) ValidCategory(ctx context.Context, category string) bool {
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM categories WHERE name = ? AND active = 1`, category).Scan(&count); err != nil {
+		return false
+	}
+	return count == 1
+}
+
+func IsDefaultCategory(category string) bool {
 	for _, candidate := range skillCategories {
 		if candidate == category {
 			return true
@@ -342,6 +448,10 @@ func ValidCategory(category string) bool {
 }
 
 func ValidateNewSkill(input NewSkill) (NewSkill, error) {
+	return normalizeNewSkill(input)
+}
+
+func normalizeNewSkill(input NewSkill) (NewSkill, error) {
 	normalized := NewSkill{
 		Name:     strings.TrimSpace(input.Name),
 		Summary:  strings.TrimSpace(input.Summary),
@@ -354,9 +464,6 @@ func ValidateNewSkill(input NewSkill) (NewSkill, error) {
 	if normalized.Summary == "" || len([]rune(normalized.Summary)) > MaxSkillSummaryRunes {
 		return NewSkill{}, fmt.Errorf("%w: summary must contain 1-%d characters", ErrInvalidSkill, MaxSkillSummaryRunes)
 	}
-	if !ValidCategory(normalized.Category) {
-		return NewSkill{}, fmt.Errorf("%w: category is not available", ErrInvalidSkill)
-	}
 	if strings.TrimSpace(normalized.Markdown) == "" || len(normalized.Markdown) > MaxSkillMarkdownBytes {
 		return NewSkill{}, fmt.Errorf("%w: SKILL.md must contain content and be at most %d bytes", ErrInvalidSkill, MaxSkillMarkdownBytes)
 	}
@@ -364,7 +471,7 @@ func ValidateNewSkill(input NewSkill) (NewSkill, error) {
 }
 
 func (s *Store) CreateSkill(ctx context.Context, input NewSkill) (Skill, error) {
-	input, err := ValidateNewSkill(input)
+	input, err := normalizeNewSkill(input)
 	if err != nil {
 		return Skill{}, err
 	}
@@ -379,9 +486,13 @@ func (s *Store) CreateSkill(ctx context.Context, input NewSkill) (Skill, error) 
 		return Skill{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	categoryID, err := categoryIDForName(ctx, tx, input.Category)
+	if err != nil {
+		return Skill{}, err
+	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO skills(id, name, summary, category, created_at, revision) VALUES (?, ?, ?, ?, ?, 1)`,
-		id, input.Name, input.Summary, input.Category, now,
+		`INSERT INTO skills(id, name, summary, category, category_id, created_at, revision) VALUES (?, ?, ?, ?, ?, ?, 1)`,
+		id, input.Name, input.Summary, input.Category, categoryID, now,
 	); err != nil {
 		return Skill{}, fmt.Errorf("create skill: %w", err)
 	}
@@ -407,7 +518,7 @@ func (s *Store) ImportSkill(ctx context.Context, input ImportedSkill) (Skill, er
 	input.Name = strings.TrimSpace(input.Name)
 	input.Summary = strings.TrimSpace(input.Summary)
 	input.Category = strings.TrimSpace(input.Category)
-	if input.Name == "" || len([]rune(input.Name)) > MaxSkillNameRunes || input.Summary == "" || len([]rune(input.Summary)) > MaxSkillSummaryRunes || !ValidCategory(input.Category) {
+	if input.Name == "" || len([]rune(input.Name)) > MaxSkillNameRunes || input.Summary == "" || len([]rune(input.Summary)) > MaxSkillSummaryRunes {
 		return Skill{}, fmt.Errorf("%w: invalid imported skill metadata", ErrInvalidSkill)
 	}
 	var markdown []byte
@@ -447,6 +558,10 @@ func (s *Store) ImportSkill(ctx context.Context, input ImportedSkill) (Skill, er
 		return Skill{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	categoryID, err := categoryIDForName(ctx, tx, input.Category)
+	if err != nil {
+		return Skill{}, err
+	}
 	version := 1
 	if input.ExistingID != "" {
 		id = input.ExistingID
@@ -463,7 +578,7 @@ func (s *Store) ImportSkill(ctx context.Context, input ImportedSkill) (Skill, er
 		if version == 1 {
 			return Skill{}, sql.ErrNoRows
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE skills SET name = ?, summary = ?, category = ?, revision = revision + 1 WHERE id = ?`, input.Name, input.Summary, input.Category, id)
+		result, err := tx.ExecContext(ctx, `UPDATE skills SET name = ?, summary = ?, category = ?, category_id = ?, revision = revision + 1 WHERE id = ?`, input.Name, input.Summary, input.Category, categoryID, id)
 		if err != nil {
 			return Skill{}, err
 		}
@@ -474,7 +589,7 @@ func (s *Store) ImportSkill(ctx context.Context, input ImportedSkill) (Skill, er
 			return Skill{}, sql.ErrNoRows
 		}
 	} else {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO skills(id, name, summary, category, created_at, revision) VALUES (?, ?, ?, ?, ?, 1)`, id, input.Name, input.Summary, input.Category, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO skills(id, name, summary, category, category_id, created_at, revision) VALUES (?, ?, ?, ?, ?, ?, 1)`, id, input.Name, input.Summary, input.Category, categoryID, now); err != nil {
 			return Skill{}, err
 		}
 	}
@@ -508,8 +623,9 @@ func (s *Store) ListArchivedSkills(ctx context.Context) ([]Skill, error) {
 
 func (s *Store) listSkills(ctx context.Context, archived bool) ([]Skill, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source, k.archived_at IS NOT NULL
+		SELECT k.id, k.name, k.summary, COALESCE(c.name, k.category), k.created_at, v.number, k.revision, v.source, k.archived_at IS NOT NULL
 		FROM skills k JOIN skill_versions v ON v.skill_id = k.id
+		LEFT JOIN categories c ON c.id = k.category_id
 		WHERE v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)
 		AND (k.archived_at IS NOT NULL) = ?
 		ORDER BY k.created_at, k.id`, archived)
@@ -521,6 +637,96 @@ func (s *Store) listSkills(ctx context.Context, archived bool) ([]Skill, error) 
 	for rows.Next() {
 		var skill Skill
 		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CreatedAt, &skill.Version, &skill.Revision, &skill.Source, &skill.Archived); err != nil {
+			return nil, err
+		}
+		skills = append(skills, skill)
+	}
+	return skills, rows.Err()
+}
+
+func (s *Store) SearchSkills(ctx context.Context, filter SearchFilter) ([]Skill, error) {
+	skills, err := s.ListSkills(ctx)
+	if err != nil {
+		return nil, err
+	}
+	query := strings.ToLower(strings.TrimSpace(filter.Query))
+	category := strings.TrimSpace(filter.Category)
+	tag := strings.TrimSpace(filter.Tag)
+	matches := make([]Skill, 0, len(skills))
+	for _, skill := range skills {
+		tags, err := s.TagsForSkill(ctx, skill.ID)
+		if err != nil {
+			return nil, err
+		}
+		skill.Tags = tags
+		if category != "" && skill.Category != category {
+			continue
+		}
+		if tag != "" && !containsString(tags, tag) {
+			continue
+		}
+		if query == "" {
+			matches = append(matches, skill)
+			continue
+		}
+		detail, err := s.GetSkill(ctx, skill.ID)
+		if err != nil {
+			return nil, err
+		}
+		fileNames, err := s.SkillFileNames(ctx, skill.ID, skill.Version)
+		if err != nil {
+			return nil, err
+		}
+		fields := []string{skill.Name, skill.Summary}
+		fields = append(fields, tags...)
+		fields = append(fields, detail.SkillMarkdown)
+		fields = append(fields, fileNames...)
+		for _, field := range fields {
+			if strings.Contains(strings.ToLower(field), query) {
+				matches = append(matches, skill)
+				break
+			}
+		}
+	}
+	return matches, nil
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) SkillFileNames(ctx context.Context, id string, version int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT path FROM skill_files WHERE skill_id = ? AND version_number = ? ORDER BY path`, id, version)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
+}
+
+func (s *Store) FindSkillsByName(ctx context.Context, name string) ([]Skill, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT k.id, k.name, k.summary, COALESCE(c.name, k.category), k.created_at FROM skills k LEFT JOIN categories c ON c.id = k.category_id WHERE k.name = ? AND k.archived_at IS NULL ORDER BY k.created_at, k.id`, name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var skills []Skill
+	for rows.Next() {
+		var skill Skill
+		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CreatedAt); err != nil {
 			return nil, err
 		}
 		skills = append(skills, skill)
@@ -595,29 +801,13 @@ func (s *Store) DeleteArchivedSkill(ctx context.Context, id string) error {
 
 var ErrSkillNotArchived = errors.New("skill must be archived before permanent deletion")
 
-func (s *Store) FindSkillsByName(ctx context.Context, name string) ([]Skill, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, summary, category, created_at FROM skills WHERE name = ? AND archived_at IS NULL ORDER BY created_at, id`, name)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var skills []Skill
-	for rows.Next() {
-		var skill Skill
-		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CreatedAt); err != nil {
-			return nil, err
-		}
-		skills = append(skills, skill)
-	}
-	return skills, rows.Err()
-}
-
 func (s *Store) GetSkill(ctx context.Context, id string) (SkillDetail, error) {
 	var detail SkillDetail
 	err := s.db.QueryRowContext(ctx, `
-		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source, k.archived_at IS NOT NULL, f.content,
+		SELECT k.id, k.name, k.summary, COALESCE(c.name, k.category), k.created_at, v.number, k.revision, v.source, k.archived_at IS NOT NULL, f.content,
 			v.source_repository_url, v.source_directory, v.source_commit, v.source_url, v.source_imported_at
 		FROM skills k
+		LEFT JOIN categories c ON c.id = k.category_id
 		JOIN skill_versions v ON v.skill_id = k.id
 		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number AND f.path = 'SKILL.md'
 		WHERE k.id = ? AND k.archived_at IS NULL AND v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)`, id,
@@ -632,9 +822,10 @@ func (s *Store) GetSkill(ctx context.Context, id string) (SkillDetail, error) {
 func (s *Store) GetArchivedSkill(ctx context.Context, id string) (SkillDetail, error) {
 	var detail SkillDetail
 	err := s.db.QueryRowContext(ctx, `
-		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source, k.archived_at IS NOT NULL, f.content,
+		SELECT k.id, k.name, k.summary, COALESCE(c.name, k.category), k.created_at, v.number, k.revision, v.source, k.archived_at IS NOT NULL, f.content,
 			v.source_repository_url, v.source_directory, v.source_commit, v.source_url, v.source_imported_at
 		FROM skills k
+		LEFT JOIN categories c ON c.id = k.category_id
 		JOIN skill_versions v ON v.skill_id = k.id
 		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number AND f.path = 'SKILL.md'
 		WHERE k.id = ? AND k.archived_at IS NOT NULL AND v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)`, id,
@@ -687,7 +878,7 @@ func (s *Store) ListSkillVersions(ctx context.Context, id string) ([]SkillVersio
 }
 
 func (s *Store) UpdateSkill(ctx context.Context, id string, expectedVersion, expectedRevision int, input NewSkill) (Skill, error) {
-	input, err := ValidateNewSkill(input)
+	input, err := normalizeNewSkill(input)
 	if err != nil {
 		return Skill{}, err
 	}
@@ -720,7 +911,7 @@ func (s *Store) UpdateSkill(ctx context.Context, id string, expectedVersion, exp
 	var currentName, currentSummary, currentCategory string
 	var currentRevision int
 	var archivedAt sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT name, summary, category, revision, archived_at FROM skills WHERE id = ?`, id).Scan(&currentName, &currentSummary, &currentCategory, &currentRevision, &archivedAt); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT k.name, k.summary, COALESCE(c.name, k.category), k.revision, k.archived_at FROM skills k LEFT JOIN categories c ON c.id = k.category_id WHERE k.id = ?`, id).Scan(&currentName, &currentSummary, &currentCategory, &currentRevision, &archivedAt); err != nil {
 		return Skill{}, err
 	}
 	if archivedAt.Valid {
@@ -736,7 +927,11 @@ func (s *Store) UpdateSkill(ctx context.Context, id string, expectedVersion, exp
 		return Skill{ID: id, Name: currentName, Summary: currentSummary, Category: currentCategory, Version: current, Revision: currentRevision, Source: "web"}, nil
 	}
 	if metadataChanged {
-		if _, err := tx.ExecContext(ctx, `UPDATE skills SET name = ?, summary = ?, category = ? WHERE id = ?`, input.Name, input.Summary, input.Category, id); err != nil {
+		categoryID, err := categoryIDForName(ctx, tx, input.Category)
+		if err != nil {
+			return Skill{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE skills SET name = ?, summary = ?, category = ?, category_id = ? WHERE id = ?`, input.Name, input.Summary, input.Category, categoryID, id); err != nil {
 			return Skill{}, fmt.Errorf("update skill metadata: %w", err)
 		}
 	}
@@ -823,7 +1018,7 @@ func (s *Store) RestoreSkillVersion(ctx context.Context, id string, sourceVersio
 		return Skill{}, fmt.Errorf("commit restored skill version: %w", err)
 	}
 	var detail Skill
-	if err := s.db.QueryRowContext(ctx, `SELECT name, summary, category, created_at FROM skills WHERE id = ?`, id).Scan(&detail.Name, &detail.Summary, &detail.Category, &detail.CreatedAt); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT k.name, k.summary, COALESCE(c.name, k.category), k.created_at FROM skills k LEFT JOIN categories c ON c.id = k.category_id WHERE k.id = ?`, id).Scan(&detail.Name, &detail.Summary, &detail.Category, &detail.CreatedAt); err != nil {
 		return Skill{}, err
 	}
 	detail.ID = id
@@ -834,6 +1029,283 @@ func (s *Store) RestoreSkillVersion(ctx context.Context, id string, sourceVersio
 }
 
 var ErrVersionConflict = errors.New("skill version conflict")
+
+var (
+	ErrCategoryInUse  = errors.New("category is used by an active skill")
+	ErrEntityNotFound = errors.New("organize entity not found")
+)
+
+func (s *Store) Categories(ctx context.Context, includeInactive bool) ([]Category, error) {
+	query := `SELECT id, name, active FROM categories`
+	if !includeInactive {
+		query += ` WHERE active = 1`
+	}
+	query += ` ORDER BY created_at, id`
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var categories []Category
+	for rows.Next() {
+		var category Category
+		var active int
+		if err := rows.Scan(&category.ID, &category.Name, &active); err != nil {
+			return nil, err
+		}
+		category.Active = active == 1
+		categories = append(categories, category)
+	}
+	return categories, rows.Err()
+}
+
+func (s *Store) CreateCategory(ctx context.Context, name string) (Category, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || len([]rune(name)) > 80 {
+		return Category{}, fmt.Errorf("%w: category name must contain 1-80 characters", ErrInvalidSkill)
+	}
+	id, err := randomID()
+	if err != nil {
+		return Category{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO categories(id, name, active, created_at) VALUES (?, ?, 1, ?)`, id, name, now); err != nil {
+		return Category{}, err
+	}
+	return Category{ID: id, Name: name, Active: true}, nil
+}
+
+func (s *Store) StopCategory(ctx context.Context, name string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM categories WHERE name = ?`, name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrEntityNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var used int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM skills WHERE category_id = ? AND archived_at IS NULL`, id).Scan(&used); err != nil {
+		return err
+	}
+	if used > 0 {
+		return ErrCategoryInUse
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE categories SET active = 0 WHERE id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) RenameCategory(ctx context.Context, oldName, newName string) error {
+	oldName = strings.TrimSpace(oldName)
+	newName = strings.TrimSpace(newName)
+	if newName == "" || len([]rune(newName)) > 80 {
+		return fmt.Errorf("%w: category name must contain 1-80 characters", ErrInvalidSkill)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM categories WHERE name = ?`, oldName).Scan(&id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrEntityNotFound
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE categories SET name = ? WHERE id = ?`, newName, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) MoveSkillCategory(ctx context.Context, skillID, category string) error {
+	category = strings.TrimSpace(category)
+	var active int
+	var categoryID string
+	err := s.db.QueryRowContext(ctx, `SELECT id, active FROM categories WHERE name = ?`, category).Scan(&categoryID, &active)
+	if errors.Is(err, sql.ErrNoRows) || active != 1 {
+		return fmt.Errorf("%w: category is not active", ErrInvalidSkill)
+	}
+	if err != nil {
+		return err
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE skills SET category = ?, category_id = ?, revision = revision + 1 WHERE id = ?`, category, categoryID, skillID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (s *Store) Tags(ctx context.Context, includeInactive bool) ([]Tag, error) {
+	query := `SELECT id, name, active FROM tags`
+	if !includeInactive {
+		query += ` WHERE active = 1`
+	}
+	query += ` ORDER BY created_at, id`
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tags []Tag
+	for rows.Next() {
+		var tag Tag
+		var active int
+		if err := rows.Scan(&tag.ID, &tag.Name, &active); err != nil {
+			return nil, err
+		}
+		tag.Active = active == 1
+		tags = append(tags, tag)
+	}
+	return tags, rows.Err()
+}
+
+func (s *Store) CreateTag(ctx context.Context, name string) (Tag, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || len([]rune(name)) > 80 {
+		return Tag{}, fmt.Errorf("%w: tag name must contain 1-80 characters", ErrInvalidSkill)
+	}
+	id, err := randomID()
+	if err != nil {
+		return Tag{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO tags(id, name, active, created_at) VALUES (?, ?, 1, ?)`, id, name, now); err != nil {
+		return Tag{}, err
+	}
+	return Tag{ID: id, Name: name, Active: true}, nil
+}
+
+func categoryIDForName(ctx context.Context, tx *sql.Tx, name string) (string, error) {
+	var id string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM categories WHERE name = ? AND active = 1`, name).Scan(&id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("%w: category is not active", ErrInvalidSkill)
+		}
+		return "", err
+	}
+	return id, nil
+}
+
+func (s *Store) StopTag(ctx context.Context, name string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE name = ?`, name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrEntityNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var used int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM skill_tags st JOIN tags t ON t.id = st.tag_id JOIN skills k ON k.id = st.skill_id WHERE t.name = ? AND k.archived_at IS NULL`, name).Scan(&used); err != nil {
+		return err
+	}
+	if used > 0 {
+		return ErrCategoryInUse
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tags SET active = 0 WHERE id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SetSkillTags(ctx context.Context, skillID string, names []string) error {
+	normalized := normalizeTagNames(names)
+	for _, name := range normalized {
+		if len([]rune(name)) > 80 {
+			return fmt.Errorf("%w: tag name is too long", ErrInvalidSkill)
+		}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM skills WHERE id = ?`, skillID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return sql.ErrNoRows
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM skill_tags WHERE skill_id = ?`, skillID); err != nil {
+		return err
+	}
+	for _, name := range normalized {
+		var tagID string
+		err := tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE name = ? AND active = 1`, name).Scan(&tagID)
+		if errors.Is(err, sql.ErrNoRows) {
+			tagID, err = randomID()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO tags(id, name, active, created_at) VALUES (?, ?, 1, ?)`, tagID, name, now); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO skill_tags(skill_id, tag_id) VALUES (?, ?)`, skillID, tagID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func normalizeTagNames(names []string) []string {
+	seen := make(map[string]struct{}, len(names))
+	result := make([]string, 0, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		result = append(result, name)
+	}
+	return result
+}
+
+func (s *Store) TagsForSkill(ctx context.Context, skillID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT t.name FROM skill_tags st JOIN tags t ON t.id = st.tag_id WHERE st.skill_id = ? ORDER BY t.name`, skillID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tags []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		tags = append(tags, name)
+	}
+	return tags, rows.Err()
+}
 
 func (s *Store) SkillFiles(ctx context.Context, id string) (int, map[string][]byte, error) {
 	var version int
