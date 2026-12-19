@@ -120,6 +120,7 @@ var migrations = []string{
 		PRIMARY KEY (skill_id, version_number, path),
 		FOREIGN KEY (skill_id, version_number) REFERENCES skill_versions(skill_id, number) ON DELETE CASCADE
 	);`,
+	`ALTER TABLE skills ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -237,12 +238,21 @@ type Skill struct {
 	Category  string
 	CreatedAt string
 	Version   int
+	Revision  int
 	Source    string
 }
 
 type SkillDetail struct {
 	Skill
 	SkillMarkdown string
+}
+
+type SkillVersion struct {
+	SkillID   string
+	Number    int
+	CreatedAt string
+	Source    string
+	Markdown  string
 }
 
 type NewSkill struct {
@@ -322,7 +332,7 @@ func (s *Store) CreateSkill(ctx context.Context, input NewSkill) (Skill, error) 
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO skills(id, name, summary, category, created_at) VALUES (?, ?, ?, ?, ?)`,
+		`INSERT INTO skills(id, name, summary, category, created_at, revision) VALUES (?, ?, ?, ?, ?, 1)`,
 		id, input.Name, input.Summary, input.Category, now,
 	); err != nil {
 		return Skill{}, fmt.Errorf("create skill: %w", err)
@@ -342,12 +352,12 @@ func (s *Store) CreateSkill(ctx context.Context, input NewSkill) (Skill, error) 
 	if err := tx.Commit(); err != nil {
 		return Skill{}, fmt.Errorf("commit skill: %w", err)
 	}
-	return Skill{ID: id, Name: input.Name, Summary: input.Summary, Category: input.Category, CreatedAt: now, Version: 1, Source: "web"}, nil
+	return Skill{ID: id, Name: input.Name, Summary: input.Summary, Category: input.Category, CreatedAt: now, Version: 1, Revision: 1, Source: "web"}, nil
 }
 
 func (s *Store) ListSkills(ctx context.Context) ([]Skill, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, v.source
+		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source
 		FROM skills k JOIN skill_versions v ON v.skill_id = k.id
 		WHERE v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)
 		ORDER BY k.created_at, k.id`)
@@ -358,7 +368,7 @@ func (s *Store) ListSkills(ctx context.Context) ([]Skill, error) {
 	var skills []Skill
 	for rows.Next() {
 		var skill Skill
-		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CreatedAt, &skill.Version, &skill.Source); err != nil {
+		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Summary, &skill.Category, &skill.CreatedAt, &skill.Version, &skill.Revision, &skill.Source); err != nil {
 			return nil, err
 		}
 		skills = append(skills, skill)
@@ -369,17 +379,127 @@ func (s *Store) ListSkills(ctx context.Context) ([]Skill, error) {
 func (s *Store) GetSkill(ctx context.Context, id string) (SkillDetail, error) {
 	var detail SkillDetail
 	err := s.db.QueryRowContext(ctx, `
-		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, v.source, f.content
+		SELECT k.id, k.name, k.summary, k.category, k.created_at, v.number, k.revision, v.source, f.content
 		FROM skills k
 		JOIN skill_versions v ON v.skill_id = k.id
 		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number AND f.path = 'SKILL.md'
 		WHERE k.id = ? AND v.number = (SELECT MAX(number) FROM skill_versions WHERE skill_id = k.id)`, id,
-	).Scan(&detail.ID, &detail.Name, &detail.Summary, &detail.Category, &detail.CreatedAt, &detail.Version, &detail.Source, &detail.SkillMarkdown)
+	).Scan(&detail.ID, &detail.Name, &detail.Summary, &detail.Category, &detail.CreatedAt, &detail.Version, &detail.Revision, &detail.Source, &detail.SkillMarkdown)
 	if err != nil {
 		return SkillDetail{}, err
 	}
 	return detail, nil
 }
+
+func (s *Store) GetSkillVersion(ctx context.Context, id string, number int) (SkillVersion, error) {
+	var version SkillVersion
+	err := s.db.QueryRowContext(ctx, `
+		SELECT v.skill_id, v.number, v.created_at, v.source, f.content
+		FROM skill_versions v
+		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number
+		WHERE v.skill_id = ? AND v.number = ? AND f.path = 'SKILL.md'`, id, number,
+	).Scan(&version.SkillID, &version.Number, &version.CreatedAt, &version.Source, &version.Markdown)
+	if err != nil {
+		return SkillVersion{}, err
+	}
+	return version, nil
+}
+
+func (s *Store) ListSkillVersions(ctx context.Context, id string) ([]SkillVersion, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT v.skill_id, v.number, v.created_at, v.source, f.content
+		FROM skill_versions v
+		JOIN skill_files f ON f.skill_id = v.skill_id AND f.version_number = v.number
+		WHERE v.skill_id = ? AND f.path = 'SKILL.md'
+		ORDER BY v.number DESC`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var versions []SkillVersion
+	for rows.Next() {
+		var version SkillVersion
+		if err := rows.Scan(&version.SkillID, &version.Number, &version.CreatedAt, &version.Source, &version.Markdown); err != nil {
+			return nil, err
+		}
+		versions = append(versions, version)
+	}
+	return versions, rows.Err()
+}
+
+func (s *Store) UpdateSkill(ctx context.Context, id string, expectedVersion, expectedRevision int, input NewSkill) (Skill, error) {
+	input, err := ValidateNewSkill(input)
+	if err != nil {
+		return Skill{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Skill{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var current int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(number), 0) FROM skill_versions WHERE skill_id = ?`, id).Scan(&current); err != nil {
+		return Skill{}, fmt.Errorf("read current skill version: %w", err)
+	}
+	if current == 0 {
+		return Skill{}, sql.ErrNoRows
+	}
+	if current != expectedVersion {
+		return Skill{}, ErrVersionConflict
+	}
+	var currentMarkdown []byte
+	if err := tx.QueryRowContext(ctx, `
+		SELECT f.content
+		FROM skill_files f
+		WHERE f.skill_id = ? AND f.version_number = ? AND f.path = 'SKILL.md'`, id, current,
+	).Scan(&currentMarkdown); err != nil {
+		return Skill{}, fmt.Errorf("read current skill content: %w", err)
+	}
+
+	var currentName, currentSummary, currentCategory string
+	var currentRevision int
+	if err := tx.QueryRowContext(ctx, `SELECT name, summary, category, revision FROM skills WHERE id = ?`, id).Scan(&currentName, &currentSummary, &currentCategory, &currentRevision); err != nil {
+		return Skill{}, err
+	}
+	if currentRevision != expectedRevision {
+		return Skill{}, ErrVersionConflict
+	}
+	next := current + 1
+	contentChanged := string(currentMarkdown) != input.Markdown
+	metadataChanged := currentName != input.Name || currentSummary != input.Summary || currentCategory != input.Category
+	if !contentChanged && !metadataChanged {
+		return Skill{ID: id, Name: currentName, Summary: currentSummary, Category: currentCategory, Version: current, Revision: currentRevision, Source: "web"}, nil
+	}
+	if metadataChanged {
+		if _, err := tx.ExecContext(ctx, `UPDATE skills SET name = ?, summary = ?, category = ? WHERE id = ?`, input.Name, input.Summary, input.Category, id); err != nil {
+			return Skill{}, fmt.Errorf("update skill metadata: %w", err)
+		}
+	}
+	if contentChanged {
+		digest := sha256Hex([]byte(input.Markdown))
+		if _, err := tx.ExecContext(ctx, `INSERT INTO skill_versions(skill_id, number, created_at, source, content_digest) VALUES (?, ?, ?, ?, ?)`, id, next, now, "web", digest); err != nil {
+			return Skill{}, fmt.Errorf("create skill version: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO skill_files(skill_id, version_number, path, content) VALUES (?, ?, 'SKILL.md', ?)`, id, next, []byte(input.Markdown)); err != nil {
+			return Skill{}, fmt.Errorf("save skill version file: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE skills SET revision = revision + 1 WHERE id = ?`, id); err != nil {
+		return Skill{}, fmt.Errorf("record skill revision: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Skill{}, fmt.Errorf("commit skill update: %w", err)
+	}
+	version := current
+	if contentChanged {
+		version = next
+	}
+	return Skill{ID: id, Name: input.Name, Summary: input.Summary, Category: input.Category, CreatedAt: now, Version: version, Revision: currentRevision + 1, Source: "web"}, nil
+}
+
+var ErrVersionConflict = errors.New("skill version conflict")
 
 func (s *Store) SkillFiles(ctx context.Context, id string) (int, map[string][]byte, error) {
 	var version int
