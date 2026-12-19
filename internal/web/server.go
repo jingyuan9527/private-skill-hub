@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"private-skill-hub/internal/backup"
 	"private-skill-hub/internal/config"
 	githubimporter "private-skill-hub/internal/github"
 	"private-skill-hub/internal/importers"
@@ -31,6 +32,8 @@ import (
 )
 
 const hostSessionCookieName = "__Host-skill-web-session"
+const maxBackupUploadBytes int64 = 512 << 20
+const maxBackupMultipartMemory int64 = 16 << 20
 
 type Server struct {
 	config   config.Config
@@ -100,6 +103,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /skills/{id}/shares/revoke", s.requireSkillForm(s.revokeShare))
 	s.mux.HandleFunc("GET /s/{token}", s.sharedInstallPage)
 	s.mux.HandleFunc("GET /s/{token}/download", s.sharedDownload)
+	s.mux.HandleFunc("GET /backup", s.requirePageSession(s.backupPage))
+	s.mux.HandleFunc("POST /backup/export", s.requireCSRF(s.exportBackup))
+	s.mux.HandleFunc("POST /backup/restore", s.requireBackupForm(s.restoreBackup))
 	s.mux.HandleFunc("GET /", s.home)
 }
 
@@ -271,6 +277,132 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = io.WriteString(w, managementDocument(session.csrfToken, skills, categories, tags, r.URL.Query().Get("q"), r.URL.Query().Get("category"), r.URL.Query().Get("tag")))
+}
+
+func (s *Server) backupPage(w http.ResponseWriter, r *http.Request) {
+	session := sessionFrom(r, s)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, backupDocument(session.csrfToken))
+}
+
+func (s *Server) exportBackup(w http.ResponseWriter, r *http.Request) {
+	payload, err := s.store.ExportBackup(r.Context())
+	if err != nil {
+		http.Error(w, "无法生成完整备份", http.StatusInternalServerError)
+		return
+	}
+	archive, err := backup.Build(payload, r.PostForm.Get("password"))
+	if err != nil {
+		http.Error(w, "无法生成完整备份", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="private-skill-hub-backup.zip"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(archive)
+}
+
+func (s *Server) restoreBackup(w http.ResponseWriter, r *http.Request) {
+	password := r.PostForm.Get("password")
+	archive, err := readUploadedFile(r, "backup", 512<<20)
+	if err != nil {
+		http.Error(w, "请上传有效的备份 ZIP", http.StatusBadRequest)
+		return
+	}
+	if r.FormValue("confirm") != "restore" {
+		http.Error(w, "请确认整库恢复", http.StatusBadRequest)
+		return
+	}
+	payload, err := backup.Decode(archive, password, store.SchemaVersion())
+	if err != nil {
+		if errors.Is(err, backup.ErrWrongPassword) {
+			http.Error(w, "备份密码不正确或备份已损坏", http.StatusUnprocessableEntity)
+		} else if errors.Is(err, backup.ErrNewerBackup) {
+			http.Error(w, "备份格式比当前程序更新，无法恢复", http.StatusConflict)
+		} else {
+			http.Error(w, "备份内容损坏或不兼容", http.StatusUnprocessableEntity)
+		}
+		return
+	}
+	if err := s.store.RestoreBackup(r.Context(), payload); err != nil {
+		http.Error(w, "恢复备份失败，当前数据未改变", http.StatusUnprocessableEntity)
+		return
+	}
+	http.Redirect(w, r, "/?restored=1", http.StatusSeeOther)
+}
+
+func readUploadedFile(r *http.Request, field string, limit int64) ([]byte, error) {
+	file, _, err := r.FormFile(field)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("backup upload exceeds limit")
+	}
+	return data, nil
+}
+
+func (s *Server) requireBackupForm(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		session, ok := s.authenticated(r)
+		if !ok {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "authentication required"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBackupUploadBytes+1<<20)
+		if err := r.ParseMultipartForm(maxBackupMultipartMemory); err != nil {
+			http.Error(w, "无法读取备份内容", http.StatusBadRequest)
+			return
+		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+		provided := r.FormValue("_csrf")
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(session.csrfToken)) != 1 {
+			http.Error(w, "跨站请求校验失败", http.StatusForbidden)
+			return
+		}
+		if r.FormValue("confirm") != "restore" {
+			http.Error(w, "请确认整库恢复", http.StatusBadRequest)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func backupDocument(csrfToken string) string {
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>备份与恢复 — 私人 Skill 仓库</title>
+<p><a href="/">返回列表</a></p>
+<h1>备份与恢复</h1>
+<p>导出包含全部 Skill、历史版本、分类、标签和来源信息；不包含登录密码、会话、部署配置或分享链接。备份密码可选，但遗失后无法恢复加密备份。</p>
+<form method="post" action="/backup/export">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+<label>备份密码（可选） <input type="password" name="password" autocomplete="new-password"></label>
+<button type="submit">下载完整备份</button>
+</form>
+<h2>恢复备份</h2>
+<p>恢复会整库替换当前 Skill、版本、分类、标签和来源信息，并移除当前所有分享链接；登录状态与部署配置保持不变。请先确认当前内容已另行备份。</p>
+<form method="post" action="/backup/restore" enctype="multipart/form-data">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+<label>备份文件 <input type="file" name="backup" accept=".zip,application/zip" required></label>
+<label>备份密码（若有） <input type="password" name="password" autocomplete="off"></label>
+<label>确认 <input type="checkbox" name="confirm" value="restore" required></label>
+<button type="submit">整库恢复</button>
+</form>
+</html>`
 }
 
 func (s *Server) repository(w http.ResponseWriter, r *http.Request) {
@@ -1810,7 +1942,7 @@ func managementDocument(csrfToken string, skills []store.Skill, categories []sto
 <meta name="csrf-token" content="` + csrfToken + `">
 <title>私人 Skill 仓库</title>
 <h1>私人 Skill 仓库</h1>
-<nav><a href="/skills/new">新增 Skill</a> <a href="/organize">管理分类和标签</a> <a href="/archive">归档</a></nav>
+<nav><a href="/skills/new">新增 Skill</a> <a href="/organize">管理分类和标签</a> <a href="/archive">归档</a> <a href="/backup">备份与恢复</a></nav>
 <form method="get" action="/"><label>搜索 <input name="q" value="` + escapeHTML(query) + `"></label><select name="category">` + categoryOptions.String() + `</select><select name="tag">` + tagOptions.String() + `</select><button type="submit">筛选</button></form>
 <ul>` + list.String() + `</ul>
 </html>`
