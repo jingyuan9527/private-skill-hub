@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -61,7 +63,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PATCH /api/repository", s.requireCSRF(s.updateRepository))
 	s.mux.HandleFunc("GET /skills/new", s.requirePageSession(s.newSkillPage))
 	s.mux.HandleFunc("POST /skills", s.requireSkillForm(s.createSkill))
+	s.mux.HandleFunc("GET /skills/{id}/edit", s.requirePageSession(s.editSkillPage))
+	s.mux.HandleFunc("POST /skills/{id}/edit", s.requireSkillForm(s.updateSkill))
 	s.mux.HandleFunc("GET /skills/{id}", s.requirePageSession(s.skillDetail))
+	s.mux.HandleFunc("GET /skills/{id}/versions/{number}", s.requirePageSession(s.skillVersion))
+	s.mux.HandleFunc("GET /skills/{id}/compare", s.requirePageSession(s.compareSkill))
 	s.mux.HandleFunc("GET /skills/{id}/download", s.requireSession(s.downloadSkill))
 	s.mux.HandleFunc("GET /", s.home)
 }
@@ -275,7 +281,7 @@ func (s *Server) createSkill(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/skills/"+skill.ID, http.StatusSeeOther)
 }
 
-func (s *Server) skillDetail(w http.ResponseWriter, r *http.Request) {
+func (s *Server) editSkillPage(w http.ResponseWriter, r *http.Request) {
 	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
@@ -283,7 +289,115 @@ func (s *Server) skillDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	session, _ := s.authenticated(r)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, skillDetailDocument(session.csrfToken, detail))
+	_, _ = io.WriteString(w, editSkillDocument(session.csrfToken, detail))
+}
+
+func (s *Server) updateSkill(w http.ResponseWriter, r *http.Request) {
+	expected, err := parseInt(r.PostForm.Get("version"))
+	if err != nil || expected < 1 {
+		http.Error(w, "缺少当前版本", http.StatusBadRequest)
+		return
+	}
+	expectedRevision, err := parseInt(r.PostForm.Get("revision"))
+	if err != nil || expectedRevision < 1 {
+		http.Error(w, "缺少当前修订", http.StatusBadRequest)
+		return
+	}
+	input := store.NewSkill{
+		Name:     r.PostForm.Get("name"),
+		Summary:  r.PostForm.Get("summary"),
+		Category: r.PostForm.Get("category"),
+		Markdown: r.PostForm.Get("description"),
+	}
+	if _, err := store.ValidateNewSkill(input); err != nil {
+		http.Error(w, "请填写名称、简介、主分类和 SKILL.md", http.StatusBadRequest)
+		return
+	}
+	_, err = s.store.UpdateSkill(r.Context(), r.PathValue("id"), expected, expectedRevision, input)
+	if errors.Is(err, store.ErrVersionConflict) {
+		http.Error(w, "版本已变化，请重新加载并比较后再保存", http.StatusConflict)
+		return
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, "无法保存 Skill 修改", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/skills/"+r.PathValue("id"), http.StatusSeeOther)
+}
+
+func (s *Server) skillDetail(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	versions, err := s.store.ListSkillVersions(r.Context(), detail.ID)
+	if err != nil {
+		http.Error(w, "无法读取 Skill 版本", http.StatusInternalServerError)
+		return
+	}
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, skillDetailDocument(session.csrfToken, detail, versions))
+}
+
+func (s *Server) skillVersion(w http.ResponseWriter, r *http.Request) {
+	number, err := parseInt(r.PathValue("number"))
+	if err != nil || number < 1 {
+		http.NotFound(w, r)
+		return
+	}
+	version, err := s.store.GetSkillVersion(r.Context(), r.PathValue("id"), number)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, skillVersionDocument(session.csrfToken, detail, version))
+}
+
+func (s *Server) compareSkill(w http.ResponseWriter, r *http.Request) {
+	if s.compareSkillVersion(w, r) {
+		return
+	}
+}
+
+func (s *Server) compareSkillVersion(w http.ResponseWriter, r *http.Request) bool {
+	from, fromErr := parseInt(r.URL.Query().Get("from"))
+	to, toErr := parseInt(r.URL.Query().Get("to"))
+	if fromErr != nil || toErr != nil || from < 1 || to < 1 {
+		http.Error(w, "请选择两个有效版本", http.StatusBadRequest)
+		return true
+	}
+	detail, err := s.store.GetSkill(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return true
+	}
+	fromVersion, err := s.store.GetSkillVersion(r.Context(), detail.ID, from)
+	if err != nil {
+		http.NotFound(w, r)
+		return true
+	}
+	toVersion, err := s.store.GetSkillVersion(r.Context(), detail.ID, to)
+	if err != nil {
+		http.NotFound(w, r)
+		return true
+	}
+	session, _ := s.authenticated(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, compareDocument(session.csrfToken, detail, fromVersion, toVersion))
+	return true
 }
 
 func (s *Server) downloadSkill(w http.ResponseWriter, r *http.Request) {
@@ -588,7 +702,7 @@ func newSkillDocument(csrfToken string) string {
 </html>`
 }
 
-func skillDetailDocument(csrfToken string, detail store.SkillDetail) string {
+func skillDetailDocument(csrfToken string, detail store.SkillDetail, versions []store.SkillVersion) string {
 	source := detail.Source
 	if source == "web" {
 		source = "网页创建"
@@ -603,8 +717,194 @@ func skillDetailDocument(csrfToken string, detail store.SkillDetail) string {
 <p>` + escapeHTML(detail.Summary) + `</p>
 <dl><dt>主分类</dt><dd>` + escapeHTML(detail.Category) + `</dd><dt>当前版本</dt><dd>v` + fmt.Sprint(detail.Version) + `</dd><dt>创建方式</dt><dd>` + escapeHTML(source) + `</dd></dl>
 <a href="/skills/` + escapeHTML(detail.ID) + `/download">下载 ZIP</a>
+<a href="/skills/` + escapeHTML(detail.ID) + `/edit">编辑当前版本</a>
+<a href="/skills/` + escapeHTML(detail.ID) + `/versions/` + fmt.Sprint(detail.Version) + `">查看当前版本</a>
+<nav aria-label="版本历史">` + versionHistoryLinks(detail.ID, versions) + `</nav>
+` + versionCompareForm(detail.ID, versions) + `
 <article>` + renderSafeMarkdown(detail.SkillMarkdown) + `</article>
 </html>`
+}
+
+func versionCompareForm(skillID string, versions []store.SkillVersion) string {
+	if len(versions) < 2 {
+		return ""
+	}
+	var options strings.Builder
+	for _, version := range versions {
+		options.WriteString(`<option value="` + fmt.Sprint(version.Number) + `">v` + fmt.Sprint(version.Number) + `</option>`)
+	}
+	return `<form method="get" action="/skills/` + escapeHTML(skillID) + `/compare"><label>比较版本 <select name="from">` + options.String() + `</select></label><label>到 <select name="to">` + options.String() + `</select></label><button type="submit">比较</button></form>`
+}
+
+func versionHistoryLinks(skillID string, versions []store.SkillVersion) string {
+	var links strings.Builder
+	for _, version := range versions {
+		links.WriteString(`<a href="/skills/` + escapeHTML(skillID) + `/versions/` + fmt.Sprint(version.Number) + `">v` + fmt.Sprint(version.Number) + `</a> `)
+	}
+	return links.String()
+}
+
+func editSkillDocument(csrfToken string, detail store.SkillDetail) string {
+	var options strings.Builder
+	for _, category := range store.SkillCategories() {
+		selected := ""
+		if category == detail.Category {
+			selected = " selected"
+		}
+		options.WriteString(`<option value="` + escapeHTML(category) + `"` + selected + `>` + escapeHTML(category) + `</option>`)
+	}
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>编辑 ` + escapeHTML(detail.Name) + ` — 私人 Skill 仓库</title>
+<p><a href="/skills/` + escapeHTML(detail.ID) + `">返回详情</a></p>
+<h1>编辑 ` + escapeHTML(detail.Name) + `</h1>
+<p>基于 v` + fmt.Sprint(detail.Version) + ` 编辑；保存内容会生成新版本。</p>
+<p><a href="/skills/` + escapeHTML(detail.ID) + `">取消</a></p>
+<form method="post" action="/skills/` + escapeHTML(detail.ID) + `/edit">
+<input type="hidden" name="_csrf" value="` + csrfToken + `">
+<input type="hidden" name="version" value="` + fmt.Sprint(detail.Version) + `">
+<input type="hidden" name="revision" value="` + fmt.Sprint(detail.Revision) + `">
+<label>名称 <input name="name" value="` + escapeHTML(detail.Name) + `" required maxlength="120"></label>
+<label>简介 <textarea name="summary" required maxlength="500">` + escapeHTML(detail.Summary) + `</textarea></label>
+<label>主分类 <select name="category" required><option value="">请选择主分类</option>` + options.String() + `</select></label>
+<label>SKILL.md <textarea name="description" required>` + escapeHTML(detail.SkillMarkdown) + `</textarea></label>
+<button type="submit">保存新版本</button>
+</form>
+</html>`
+}
+
+func skillVersionDocument(csrfToken string, detail store.SkillDetail, version store.SkillVersion) string {
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>` + escapeHTML(detail.Name) + ` v` + fmt.Sprint(version.Number) + ` — 私人 Skill 仓库</title>
+<p><a href="/skills/` + escapeHTML(detail.ID) + `">返回详情</a></p>
+<h1>` + escapeHTML(detail.Name) + ` — 版本 v` + fmt.Sprint(version.Number) + `</h1>
+<dl><dt>创建时间</dt><dd>` + escapeHTML(version.CreatedAt) + `</dd><dt>来源</dt><dd>` + escapeHTML(version.Source) + `</dd></dl>
+<article>` + renderSafeMarkdown(version.Markdown) + `</article>
+</html>`
+}
+
+func compareDocument(csrfToken string, detail store.SkillDetail, from, to store.SkillVersion) string {
+	return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="csrf-token" content="` + csrfToken + `">
+<title>` + escapeHTML(detail.Name) + ` 版本比较</title>
+<p><a href="/skills/` + escapeHTML(detail.ID) + `">返回详情</a></p>
+<h1>` + escapeHTML(detail.Name) + ` — v` + fmt.Sprint(from.Number) + ` → v` + fmt.Sprint(to.Number) + `</h1>
+<p><a href="/skills/` + escapeHTML(detail.ID) + `/compare?from=` + fmt.Sprint(to.Number) + `&amp;to=` + fmt.Sprint(from.Number) + `">反向比较</a></p>
+<pre>` + readableLineDiff(from.Markdown, to.Markdown) + `</pre>
+</html>`
+}
+
+func readableLineDiff(from, to string) string {
+	fromLines := strings.Split(from, "\n")
+	toLines := strings.Split(to, "\n")
+	operations := lineDiffOperations(fromLines, toLines)
+	var out strings.Builder
+	for _, operation := range operations {
+		out.WriteString(operation)
+		out.WriteByte('\n')
+	}
+	return out.String()
+}
+
+func lineDiffOperations(from, to []string) []string {
+	if len(from) == 0 || len(to) == 0 {
+		operations := make([]string, 0, len(from)+len(to))
+		for _, line := range from {
+			operations = append(operations, "-"+escapeHTML(line))
+		}
+		for _, line := range to {
+			operations = append(operations, "+"+escapeHTML(line))
+		}
+		return operations
+	}
+	if len(from)*len(to) > 4_000_000 {
+		return linearLineDiff(from, to)
+	}
+	table := make([][]int, len(from)+1)
+	for i := range table {
+		table[i] = make([]int, len(to)+1)
+	}
+	for i := len(from) - 1; i >= 0; i-- {
+		for j := len(to) - 1; j >= 0; j-- {
+			if from[i] == to[j] {
+				table[i][j] = table[i+1][j+1] + 1
+			} else if table[i+1][j] >= table[i][j+1] {
+				table[i][j] = table[i+1][j]
+			} else {
+				table[i][j] = table[i][j+1]
+			}
+		}
+	}
+	operations := make([]string, 0, len(from)+len(to))
+	for i, j := 0, 0; i < len(from) || j < len(to); {
+		if i < len(from) && j < len(to) && from[i] == to[j] {
+			operations = append(operations, " "+escapeHTML(from[i]))
+			i++
+			j++
+			continue
+		}
+		if i < len(from) && (j >= len(to) || table[i+1][j] >= table[i][j+1]) {
+			operations = append(operations, "-"+escapeHTML(from[i]))
+			i++
+			continue
+		}
+		operations = append(operations, "+"+escapeHTML(to[j]))
+		j++
+	}
+	return operations
+}
+
+func linearLineDiff(from, to []string) []string {
+	operations := make([]string, 0, len(from)+len(to))
+	i, j := 0, 0
+	for i < len(from) || j < len(to) {
+		if i < len(from) && j < len(to) && from[i] == to[j] {
+			operations = append(operations, " "+escapeHTML(from[i]))
+			i++
+			j++
+			continue
+		}
+		// Avoid a quadratic table for huge inputs: remove old lines until the next
+		// matching new line, otherwise insert the new line.
+		matched := false
+		for lookahead := i; lookahead < len(from); lookahead++ {
+			if j < len(to) && from[lookahead] == to[j] {
+				for i <= lookahead {
+					operations = append(operations, "-"+escapeHTML(from[i]))
+					i++
+				}
+				matched = true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		if j < len(to) {
+			operations = append(operations, "+"+escapeHTML(to[j]))
+			j++
+		} else {
+			operations = append(operations, "-"+escapeHTML(from[i]))
+			i++
+		}
+	}
+	return operations
+}
+
+func parseInt(value string) (int, error) {
+	var number int
+	_, err := fmt.Sscan(value, &number)
+	if err != nil || fmt.Sprint(number) != strings.TrimSpace(value) {
+		return 0, fmt.Errorf("invalid integer")
+	}
+	return number, nil
 }
 
 func escapeHTML(value string) string {
