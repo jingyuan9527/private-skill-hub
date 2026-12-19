@@ -1804,7 +1804,11 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		policy := "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+		if r.URL.Path == "/app" || strings.HasPrefix(r.URL.Path, "/app/") {
+			policy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+		}
+		w.Header().Set("Content-Security-Policy", policy)
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")

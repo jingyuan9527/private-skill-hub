@@ -705,7 +705,11 @@ func (s *Server) appScanImport(w http.ResponseWriter, r *http.Request) {
 func appScanResponse(id string, candidates []importers.Candidate, kind string) map[string]any {
 	items := make([]map[string]any, 0, len(candidates))
 	for _, candidate := range candidates {
-		items = append(items, map[string]any{"root": candidate.Root, "name": candidate.Name, "summary": candidate.Summary, "files": len(candidate.Files)})
+		files := make([]string, 0, len(candidate.Files))
+		for _, file := range candidate.Files {
+			files = append(files, file.Path)
+		}
+		items = append(items, map[string]any{"root": candidate.Root, "name": candidate.Name, "summary": candidate.Summary, "files": files})
 	}
 	return map[string]any{"scanId": id, "kind": kind, "candidates": items}
 }

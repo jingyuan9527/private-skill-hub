@@ -52,6 +52,30 @@ func TestEmbeddedReactAppIsServedAfterLogin(t *testing.T) {
 	}
 }
 
+func TestEmbeddedReactAppCSPAllowsOnlySameOriginAssets(t *testing.T) {
+	baseURL, _, _ := startApplication(t, testAccessPassword)
+	client := httpClient(t)
+	login := postLogin(t, client, baseURL, testAccessPassword)
+	_ = login.Body.Close()
+	if login.StatusCode != http.StatusOK {
+		t.Fatalf("login status = %d", login.StatusCode)
+	}
+	response, err := client.Get(baseURL + "/app")
+	if err != nil {
+		t.Fatalf("GET /app: %v", err)
+	}
+	defer response.Body.Close()
+	policy := response.Header.Get("Content-Security-Policy")
+	for _, required := range []string{"default-src 'self'", "script-src 'self'", "style-src 'self'", "frame-ancestors 'none'"} {
+		if !strings.Contains(policy, required) {
+			t.Fatalf("React app CSP lacks %q: %s", required, policy)
+		}
+	}
+	if strings.Contains(policy, "script-src 'unsafe-inline'") || strings.Contains(policy, "script-src 'unsafe-eval'") {
+		t.Fatalf("React app CSP permits unsafe script execution: %s", policy)
+	}
+}
+
 func TestAppJSONAPIUsesAuthenticatedSessionAndCSRF(t *testing.T) {
 	baseURL, _, _ := startApplication(t, testAccessPassword)
 	client := httpClient(t)
