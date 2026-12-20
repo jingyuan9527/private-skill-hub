@@ -4,7 +4,7 @@ import {
   Archive, ArrowLeft, BookOpen, Check, ChevronRight, CircleAlert, CircleCheck,
   Clock, Copy, Download, ExternalLink, FileText, FolderTree, Import, Layers,
   Link2, ListFilter, Lock, LogOut, MoreHorizontal, Moon, Plus, Search, Settings2,
-  Share2, ShieldCheck, Tag, Trash2, Upload, X
+  Share2, ShieldCheck, Tag, Trash2, Upload, X, Plug, KeyRound
 } from 'lucide-react'
 import './styles.css'
 
@@ -129,6 +129,7 @@ function App() {
     ['import', Import, '导入'],
     ['organize', FolderTree, '分类与标签'],
     ['archive', Archive, '归档', archivedCount],
+    ['mcp', Plug, 'MCP 接入'],
     ['backup', ShieldCheck, '备份与恢复'],
   ]
 
@@ -189,6 +190,7 @@ function App() {
         {view === 'organize' && <Organize categories={categories} tags={tags} onBack={() => go('overview')} onMutate={mutate} />}
         {view === 'import' && <ImportPanel categories={categories} hasImportRoot={false} onBack={() => go('overview')} onMutate={mutate} onCreated={async id => { await openSkill(id) }} />}
         {view === 'archive' && <ArchivePanel skills={archived} onBack={() => go('overview')} onMutate={mutate} onOpen={openSkill} />}
+        {view === 'mcp' && <McpPanel onBack={() => go('overview')} onMutate={mutate} />}
         {view === 'backup' && <BackupPanel onBack={() => go('overview')} onMutate={mutate} />}
       </main>
     </div>
@@ -412,6 +414,122 @@ function BackupPanel({ onBack, onMutate }) {
   async function exportBackup() { setWorking(true); try { const data = await api.send('/api/app/backup/export', 'POST', { password }); const bytes = Uint8Array.from(atob(data.archive), c => c.charCodeAt(0)); const url = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' })); const a = document.createElement('a'); a.href = url; a.download = 'private-skill-hub-backup.zip'; a.click(); URL.revokeObjectURL(url) } finally { setWorking(false) } }
   async function restore(e) { e.preventDefault(); if (!file || !confirm) return; const data = new FormData(); data.append('backup', file); data.append('password', restorePassword); data.append('confirm', 'restore'); setWorking(true); try { await onMutate(() => api.send('/api/app/backup/restore', 'POST', data), '备份已恢复'); setFile(null); setConfirm(false) } finally { setWorking(false) } }
   return <div className="page"><div className="section-heading"><div><p className="eyebrow">SAFETY</p><h1>备份与恢复</h1><p className="subtitle">把整个仓库握在自己手里。</p></div><button className="btn secondary" onClick={onBack}><ArrowLeft size={16} /> 返回库</button></div><div className="backup-grid"><section className="panel"><div className="panel-head"><h2><ShieldCheck size={18} /> 导出备份</h2><span>包含全部内容与历史</span></div><p className="panel-lead">下载完整备份包。可设置独立备份密码进行 AES-256-GCM 加密，密码丢失将无法恢复备份。</p><label>备份密码（可选）<input type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="留空则导出普通 ZIP" /></label><button className="btn primary full" onClick={exportBackup} disabled={working}><Download size={16} /> {working ? '处理中…' : '下载完整备份'}</button></section><section className="panel"><div className="panel-head"><h2><Upload size={18} /> 从备份恢复</h2><span>整库替换</span></div><p className="panel-lead warning-text">恢复会替换当前 Skill、版本、分类、标签和来源信息，并移除全部当前分享链接。登录状态和部署配置不会改变。</p><form className="skill-form" onSubmit={restore}><label>备份 ZIP<input type="file" accept=".zip,application/zip" onChange={e => setFile(e.target.files[0])} required /></label><label>备份密码（若有）<input type="password" value={restorePassword} onChange={e => setRestorePassword(e.target.value)} /></label><label className="check-label"><input type="checkbox" checked={confirm} onChange={e => setConfirm(e.target.checked)} /> 我已了解这会替换当前资料库</label><button className="btn danger full" disabled={!confirm || !file || working}><Upload size={16} /> 整库恢复</button></form></section></div></div>
+}
+
+const mcpToolGroups = [
+  ['发现与阅读', ['list_skills', 'get_skill', 'list_skill_versions', 'get_skill_version', 'compare_skill_versions']],
+  ['创建与维护', ['create_skill', 'update_skill', 'restore_skill_version']],
+  ['分类与标签', ['list_categories', 'create_category', 'stop_category', 'move_skill_category', 'list_tags', 'create_tag', 'stop_tag', 'assign_skill_tags']],
+  ['状态管理', ['archive_skill', 'unarchive_skill']],
+]
+
+function mcpDate(value) {
+  if (!value) return '尚未使用'
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return value
+  return parsed.toLocaleString('zh-CN', {hour12: false})
+}
+
+function McpPanel({ onBack, onMutate }) {
+  const [keys, setKeys] = useState(null)
+  const [name, setName] = useState('')
+  const [created, setCreated] = useState(null)
+  const [copied, setCopied] = useState('')
+  const [showExample, setShowExample] = useState(false)
+  const endpoint = `${location.origin}/mcp`
+  const exampleConfig = JSON.stringify({
+    mcpServers: {
+      'skill-vault': {type: 'http', url: endpoint, headers: {Authorization: 'Bearer <YOUR_MCP_KEY>'}}
+    }
+  }, null, 2)
+
+  async function loadKeys() {
+    try {
+      const result = await api.get('/api/app/mcp/keys')
+      setKeys(result.keys || [])
+    } catch (err) { setKeys([]) }
+  }
+  useEffect(() => { loadKeys() }, [])
+
+  async function createKey(e) {
+    e.preventDefault()
+    const trimmed = name.trim()
+    if (!trimmed) return
+    const result = await onMutate(() => api.send('/api/app/mcp/keys', 'POST', {name: trimmed}), 'MCP Key 已创建')
+    setCreated(result)
+    setName('')
+    await loadKeys()
+  }
+
+  async function revokeKey(key) {
+    if (!window.confirm(`撤销 MCP Key「${key.name}」？使用该 Key 的 Agent 会立即失去访问。`)) return
+    await onMutate(() => api.send(`/api/app/mcp/keys/${key.id}/revoke`, 'POST', {}), 'MCP Key 已撤销')
+    if (created?.id === key.id) setCreated(null)
+    await loadKeys()
+  }
+
+  async function copy(value, marker) {
+    try { await navigator.clipboard.writeText(value); setCopied(marker); setTimeout(() => setCopied(''), 1600) } catch { setCopied('failed') }
+  }
+
+  return <div className="page mcp-page">
+    <div className="section-heading">
+      <div><p className="eyebrow">AGENT ACCESS</p><h1>MCP 接入</h1><p className="subtitle">让受信任的 Agent 经同一个 HTTPS 入口维护你的 Skill 库；每个 Key 独立命名、可单独撤销。</p></div>
+      <button className="btn secondary" onClick={onBack}><ArrowLeft size={16} aria-hidden="true" /> 返回库</button>
+    </div>
+
+    <div className="mcp-grid">
+      <section className="panel mcp-endpoint-panel">
+        <div className="panel-head"><h2><Plug size={18} aria-hidden="true" /> MCP 端点</h2><span className="mcp-proto">Streamable HTTP · 无状态 · POST</span></div>
+        <div className="mcp-endpoint"><code>{endpoint}</code><button type="button" className="btn secondary compact" onClick={() => copy(endpoint, 'endpoint')}><Copy size={14} aria-hidden="true" /> {copied === 'endpoint' ? '已复制' : '复制'}</button></div>
+        <ul className="mcp-facts">
+          <li><ShieldCheck size={14} aria-hidden="true" /><span>认证：请求头 <code>Authorization: Bearer mcp_…</code>；不依赖浏览器 Cookie 或 CSRF。</span></li>
+          <li><Lock size={14} aria-hidden="true" /><span>生产环境只接受受信任反向代理转发的 HTTPS 请求；本地 HTTP 实例也可用于验收。</span></li>
+          <li><FileText size={14} aria-hidden="true" /><span>协议：JSON-RPC 2.0 / MCP <code>2025-06-18</code>（兼容 <code>2025-03-26</code>）；<code>GET /mcp</code> 返回 405。</span></li>
+        </ul>
+      </section>
+
+      <section className="panel mcp-create-panel">
+        <div className="panel-head"><h2><KeyRound size={18} aria-hidden="true" /> 创建 MCP Key</h2><span>{keys ? `${keys.filter(k => !k.revokedAt).length} 个生效中` : '读取中…'}</span></div>
+        <p className="panel-lead">给不同的 Agent 分配独立 Key。完整 Key 只在创建后的这一次显示，请立即保存到 Agent 的密钥管理器中。</p>
+        <form className="mcp-create-form" onSubmit={createKey}>
+          <label htmlFor="mcp-key-name">Key 名称</label>
+          <div className="mcp-create-row"><input id="mcp-key-name" value={name} maxLength={80} onChange={e => setName(e.target.value)} placeholder="例如：Codex 桌面端" required /><button className="btn primary" disabled={!name.trim()}><Plus size={16} aria-hidden="true" /> 生成 Key</button></div>
+        </form>
+        {created && <div className="mcp-created" role="status">
+          <div className="mcp-created-head"><CircleCheck size={17} aria-hidden="true" /><strong>“{created.name}” 的 Key 已创建</strong><button type="button" className="icon-btn" aria-label="关闭并清除明文显示" onClick={() => setCreated(null)}><X size={16} aria-hidden="true" /></button></div>
+          <code className="mcp-secret">{created.key}</code>
+          <div className="mcp-created-foot"><span>此明文不会再次显示。关闭后只保留名称和最近使用时间。</span><button type="button" className="btn secondary compact" onClick={() => copy(created.key, 'secret')}><Copy size={14} aria-hidden="true" /> {copied === 'secret' ? '已复制' : '复制 Key'}</button></div>
+        </div>}
+      </section>
+    </div>
+
+    <section className="panel mcp-keys-panel">
+      <div className="panel-head"><h2><KeyRound size={18} aria-hidden="true" /> 已有的 Key</h2><span>只保存哈希，不写入备份和日志</span></div>
+      {!keys ? <div className="loading-line">正在读取 MCP Key…</div> : keys.length === 0 ? <div className="empty small"><p>还没有 MCP Key。先创建一个，再把完整 Key 配置到 Agent。</p></div> : <div className="mcp-key-list">
+        {keys.map(key => <div className={`mcp-key-row ${key.revokedAt ? 'revoked' : ''}`} key={key.id}>
+          <div className="mcp-key-avatar"><KeyRound size={16} aria-hidden="true" /></div>
+          <div className="mcp-key-main"><strong>{key.name}</strong><span>创建 {mcpDate(key.createdAt)} · 最近使用 {mcpDate(key.lastUsedAt)}</span></div>
+          <span className={key.revokedAt ? 'state revoked' : 'state active'}>{key.revokedAt ? '已撤销' : '生效中'}</span>
+          {!key.revokedAt && <button type="button" className="btn danger-soft compact" onClick={() => revokeKey(key)}><Trash2 size={14} aria-hidden="true" /> 撤销</button>}
+        </div>)}
+      </div>}
+    </section>
+
+    <section className="panel mcp-tools-panel">
+      <div className="panel-head"><h2><ListFilter size={18} aria-hidden="true" /> Agent 可用的维护工具</h2><span>项目级维护权限 · 不含删除、备份与 Key 管理</span></div>
+      <p className="panel-lead">共 {mcpToolGroups.flatMap(group => group[1]).length} 个工具。所有写入（更新、版本恢复、移动分类、分配标签、归档与取消归档）都要求带上读取时的 <code>expectedRevision</code>；<code>update_skill</code> 与版本恢复还要求 <code>expectedVersion</code>。过期会返回冲突，不会静默覆盖。</p>
+      <div className="mcp-tool-grid">
+        {mcpToolGroups.map(([group, tools]) => <div className="mcp-tool-group" key={group}><h3>{group}</h3><div className="mcp-tool-tags">{tools.map(tool => <code key={tool}>{tool}</code>)}</div></div>)}
+      </div>
+      <div className="mcp-excluded"><ShieldCheck size={15} aria-hidden="true" /><span>不会通过 MCP 提供：永久删除、密码/部署设置、会话、MCP Key 管理、整库备份恢复与升级操作。</span></div>
+    </section>
+
+    <section className="panel mcp-example-panel">
+      <div className="panel-head"><h2><FileText size={18} aria-hidden="true" /> 客户端配置示例</h2><button type="button" className="btn secondary compact" onClick={() => setShowExample(v => !v)}>{showExample ? '收起示例' : '展开示例'}</button></div>
+      {showExample && <div className="mcp-example"><p className="panel-lead">将 <code>&lt;YOUR_MCP_KEY&gt;</code> 替换成刚创建的一次性 Key。支持 Streamable HTTP 的 MCP 客户端可直接使用：</p><pre>{exampleConfig}</pre><p className="panel-lead">Agent 可先调用 <code>tools/list</code> 发现全部维护工具，再通过 <code>tools/call</code> 使用。</p></div>}
+    </section>
+  </div>
 }
 
 createRoot(document.getElementById('root')).render(<App />)

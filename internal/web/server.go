@@ -69,6 +69,8 @@ func (s *Server) routes() {
 	s.appRoutes()
 	s.mux.HandleFunc("GET /healthz", s.health)
 	s.mux.HandleFunc("GET /version", s.buildVersion)
+	s.mux.HandleFunc("POST /mcp", s.mcpEndpoint)
+	s.mux.HandleFunc("GET /mcp", s.mcpEndpoint)
 	s.mux.HandleFunc("GET /login", s.loginPage)
 	s.mux.HandleFunc("GET /login/assets/login.css", s.loginStylesheet)
 	s.mux.HandleFunc("POST /login", s.login)

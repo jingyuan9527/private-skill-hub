@@ -141,12 +141,12 @@ page_contains_skill "$successful_base" "$successful_jar"
 python3 - "$successful_data/internal-snapshots" <<'PY'
 import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
-snapshots = sorted(root.glob("pre-migration-21-to-22-*"))
+snapshots = sorted(root.glob("pre-migration-21-to-23-*"))
 assert len(snapshots) == 1, snapshots
 snapshot = snapshots[0]
 manifest = json.loads((snapshot / "manifest.json").read_text())
 assert manifest["fromSchemaVersion"] == 21
-assert manifest["toSchemaVersion"] == 22
+assert manifest["toSchemaVersion"] == 23
 database = snapshot / manifest["database"]["path"]
 assert database.is_file()
 assert hashlib.sha256(database.read_bytes()).hexdigest() == manifest["database"]["sha256"]
@@ -233,7 +233,7 @@ with sqlite3.connect(sys.argv[1]) as database:
     name = database.execute("SELECT name FROM skills WHERE id = 'legacy-skill'").fetchone()
     assert name is None or name[0] == "Legacy image upgrade Skill"
 from pathlib import Path
-snapshots = list(Path(sys.argv[2]).glob("pre-migration-21-to-22-*"))
+snapshots = list(Path(sys.argv[2]).glob("pre-migration-21-to-23-*"))
 assert len(snapshots) == 1, snapshots
 PY
 
