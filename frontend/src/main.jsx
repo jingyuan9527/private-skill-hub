@@ -518,7 +518,7 @@ function McpPanel({ onBack, onMutate }) {
 
     <section className="panel mcp-tools-panel">
       <div className="panel-head"><h2><ListFilter size={18} aria-hidden="true" /> Agent 可用的维护工具</h2><span>项目级维护权限 · 不含删除、备份与 Key 管理</span></div>
-      <p className="panel-lead">共 {mcpToolGroups.flatMap(group => group[1]).length} 个工具。更新与版本恢复要求带上读取时的 <code>expectedVersion</code> / <code>expectedRevision</code>；过期会返回冲突，不会静默覆盖。</p>
+      <p className="panel-lead">共 {mcpToolGroups.flatMap(group => group[1]).length} 个工具。所有写入（更新、版本恢复、移动分类、分配标签、归档与取消归档）都要求带上读取时的 <code>expectedRevision</code>；<code>update_skill</code> 与版本恢复还要求 <code>expectedVersion</code>。过期会返回冲突，不会静默覆盖。</p>
       <div className="mcp-tool-grid">
         {mcpToolGroups.map(([group, tools]) => <div className="mcp-tool-group" key={group}><h3>{group}</h3><div className="mcp-tool-tags">{tools.map(tool => <code key={tool}>{tool}</code>)}</div></div>)}
       </div>

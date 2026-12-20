@@ -251,12 +251,12 @@ func TestMcpOrganizesTagsCategoriesArchivesAndRevokedKeyFails(t *testing.T) {
 	if got := mcpStructured(t, category); got["name"] != "Agent 工作流" || got["active"] != true {
 		t.Fatalf("create_category = %+v", got)
 	}
-	_, moved := mcpToolCall(t, baseURL, bearer, "move_skill_category", map[string]any{"id": id, "category": "Agent 工作流"})
-	if got := mcpStructured(t, moved); got["category"] != "Agent 工作流" {
+	_, moved := mcpToolCall(t, baseURL, bearer, "move_skill_category", map[string]any{"id": id, "category": "Agent 工作流", "expectedRevision": 1})
+	if got := mcpStructured(t, moved); got["category"] != "Agent 工作流" || int(got["revision"].(float64)) != 2 {
 		t.Fatalf("move_skill_category = %+v", got)
 	}
-	_, tagsResult := mcpToolCall(t, baseURL, bearer, "assign_skill_tags", map[string]any{"id": id, "tags": []string{"alpha", "beta"}})
-	if got := mcpStructured(t, tagsResult); len(got["tags"].([]any)) != 2 {
+	_, tagsResult := mcpToolCall(t, baseURL, bearer, "assign_skill_tags", map[string]any{"id": id, "tags": []string{"alpha", "beta"}, "expectedRevision": 2})
+	if got := mcpStructured(t, tagsResult); len(got["tags"].([]any)) != 2 || int(got["revision"].(float64)) != 3 {
 		t.Fatalf("assign_skill_tags = %+v", got)
 	}
 	_, tagCreated := mcpToolCall(t, baseURL, bearer, "create_tag", map[string]any{"name": "gamma"})
@@ -269,7 +269,7 @@ func TestMcpOrganizesTagsCategoriesArchivesAndRevokedKeyFails(t *testing.T) {
 	}
 
 	var response mcpEnvelope
-	args, _ := json.Marshal(map[string]any{"id": id, "expectedRevision": 2})
+	args, _ := json.Marshal(map[string]any{"id": id, "expectedRevision": 3})
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": map[string]any{"name": "archive_skill", "arguments": json.RawMessage(args)}})
 	raw := mcpPost(t, baseURL, bearer, string(body))
 	rawBody, _ := io.ReadAll(raw.Body)
@@ -282,7 +282,7 @@ func TestMcpOrganizesTagsCategoriesArchivesAndRevokedKeyFails(t *testing.T) {
 	if items := mcpStructured(t, archives)["skills"].([]any); len(items) != 1 || items[0].(map[string]any)["archived"] != true {
 		t.Fatalf("archived list = %+v", items)
 	}
-	_, restored := mcpToolCall(t, baseURL, bearer, "unarchive_skill", map[string]any{"id": id, "expectedRevision": 3})
+	_, restored := mcpToolCall(t, baseURL, bearer, "unarchive_skill", map[string]any{"id": id, "expectedRevision": 4})
 	if got := mcpStructured(t, restored); got["archived"] != false {
 		t.Fatalf("unarchive_skill = %+v", got)
 	}

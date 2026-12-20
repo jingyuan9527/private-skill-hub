@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"private-skill-hub/internal/config"
 	"private-skill-hub/internal/store"
 )
 
 const (
 	mcpEndpointPath    = "/mcp"
-	mcpMaxRequestBytes = 2 << 20
 	mcpDefaultProtocol = "2025-06-18"
 	mcpLegacyProtocol  = "2025-03-26"
 	mcpKeyPrefix       = "mcp_"
@@ -25,6 +25,23 @@ const (
 	mcpServerVersion   = "1.0"
 	mcpProtocolJSONRPC = "2.0"
 )
+
+// mcpRequestBodyLimit derives the HTTP body cap from the configured import
+// limits so an Agent can send attachments that the Skill package validation
+// itself accepts. Base64 encoding expands bytes by roughly 4/3 and text/JSON
+// escaping adds more, so allow 1.5x the largest configured limit plus 2 MiB
+// of envelope/escaping headroom, with a 4 MiB floor for ordinary calls.
+func mcpRequestBodyLimit(limits config.ImportLimits) int64 {
+	largest := limits.MaxFileBytes
+	if limits.MaxTotalBytes > largest {
+		largest = limits.MaxTotalBytes
+	}
+	limit := largest + largest/2 + 2<<20
+	if limit < 4<<20 {
+		limit = 4 << 20
+	}
+	return limit
+}
 
 type mcpKeyJSON struct {
 	ID         string `json:"id"`
@@ -126,7 +143,7 @@ func (s *Server) mcpEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := readLimitedBody(r.Body, mcpMaxRequestBytes)
+	body, err := readLimitedBody(r.Body, mcpRequestBodyLimit(s.config.ImportLimits))
 	if err != nil {
 		writeMCPHTTPError(w, http.StatusRequestEntityTooLarge, "MCP 请求过大")
 		return

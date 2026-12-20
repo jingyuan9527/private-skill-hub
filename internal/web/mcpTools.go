@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"private-skill-hub/internal/store"
 )
@@ -87,10 +88,11 @@ func mcpToolDefinitions() []mcpToolSpec {
 		{Name: "stop_category", Description: "Disable a category that is not used by any active Skill.", InputSchema: object(map[string]any{
 			"name": prop("string", "Category name"),
 		}, "name")},
-		{Name: "move_skill_category", Description: "Move an active Skill to another active category.", InputSchema: object(map[string]any{
-			"id":       prop("string", "Skill id"),
-			"category": prop("string", "Target active category name"),
-		}, "id", "category")},
+		{Name: "move_skill_category", Description: "Move an active Skill to another active category. Requires expectedRevision from a prior read; a stale revision returns a conflict.", InputSchema: object(map[string]any{
+			"id":               prop("string", "Skill id"),
+			"category":         prop("string", "Target active category name"),
+			"expectedRevision": map[string]any{"type": "integer", "minimum": 1, "description": "Revision observed by the Agent"},
+		}, "id", "category", "expectedRevision")},
 		{Name: "list_tags", Description: "List tag names with active state.", InputSchema: object(map[string]any{
 			"includeInactive": map[string]any{"type": "boolean", "description": "Include disabled tags"},
 		})},
@@ -100,10 +102,11 @@ func mcpToolDefinitions() []mcpToolSpec {
 		{Name: "stop_tag", Description: "Disable a tag that is not used by any active Skill.", InputSchema: object(map[string]any{
 			"name": prop("string", "Tag name"),
 		}, "name")},
-		{Name: "assign_skill_tags", Description: "Replace the complete tag set of a Skill. Tags are created when they are new and active.", InputSchema: object(map[string]any{
-			"id":   prop("string", "Skill id"),
-			"tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Complete tag name set (may be empty)"},
-		}, "id", "tags")},
+		{Name: "assign_skill_tags", Description: "Replace the complete tag set of an active Skill. Tags are created when they are new and active. Requires expectedRevision from a prior read; a stale revision returns a conflict.", InputSchema: object(map[string]any{
+			"id":               prop("string", "Skill id"),
+			"tags":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Complete tag name set (may be empty)"},
+			"expectedRevision": map[string]any{"type": "integer", "minimum": 1, "description": "Revision observed by the Agent"},
+		}, "id", "tags", "expectedRevision")},
 		{Name: "archive_skill", Description: "Archive an active Skill. Archiving permanently revokes its share links. Requires expectedRevision.", InputSchema: object(map[string]any{
 			"id":               prop("string", "Skill id"),
 			"expectedRevision": map[string]any{"type": "integer", "minimum": 1, "description": "Revision observed by the Agent"},
@@ -250,14 +253,24 @@ func (s *Server) callMCPTool(ctx context.Context, name string, raw json.RawMessa
 		return map[string]any{"name": args.Name, "active": false}, true, nil
 	case "move_skill_category":
 		var args struct {
-			ID       string `json:"id"`
-			Category string `json:"category"`
+			ID               string `json:"id"`
+			Category         string `json:"category"`
+			ExpectedRevision int    `json:"expectedRevision"`
 		}
 		if err := decodeMCPArgs(decoder, &args); err != nil {
 			return nil, true, err
 		}
-		if err := s.store.MoveSkillCategory(ctx, args.ID, args.Category); err != nil {
-			return nil, true, fmt.Errorf("cannot move Skill: %w", err)
+		if args.ExpectedRevision < 1 {
+			return nil, true, fmt.Errorf("%w: expectedRevision must be a positive integer", errMCPInvalidArguments)
+		}
+		if err := s.store.MoveSkillCategoryMCP(ctx, args.ID, args.Category, args.ExpectedRevision); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, true, fmt.Errorf("Skill not found: %s", args.ID)
+			}
+			if errors.Is(err, store.ErrInvalidSkill) {
+				return nil, true, fmt.Errorf("cannot move Skill: %w", err)
+			}
+			return nil, true, mcpStoreError(err)
 		}
 		return s.mcpGetSkill(ctx, args.ID, 0)
 	case "list_tags":
@@ -293,8 +306,9 @@ func (s *Server) callMCPTool(ctx context.Context, name string, raw json.RawMessa
 		return map[string]any{"name": args.Name, "active": false}, true, nil
 	case "assign_skill_tags":
 		var args struct {
-			ID   string   `json:"id"`
-			Tags []string `json:"tags"`
+			ID               string   `json:"id"`
+			Tags             []string `json:"tags"`
+			ExpectedRevision int      `json:"expectedRevision"`
 		}
 		if err := decodeMCPArgs(decoder, &args); err != nil {
 			return nil, true, err
@@ -302,11 +316,17 @@ func (s *Server) callMCPTool(ctx context.Context, name string, raw json.RawMessa
 		if args.Tags == nil {
 			return nil, true, fmt.Errorf("%w: tags is required", errMCPInvalidArguments)
 		}
-		if err := s.store.SetSkillTags(ctx, args.ID, args.Tags); err != nil {
+		if args.ExpectedRevision < 1 {
+			return nil, true, fmt.Errorf("%w: expectedRevision must be a positive integer", errMCPInvalidArguments)
+		}
+		if err := s.store.SetSkillTagsMCP(ctx, args.ID, args.Tags, args.ExpectedRevision, time.Now().UTC()); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, true, fmt.Errorf("Skill not found: %s", args.ID)
 			}
-			return nil, true, fmt.Errorf("cannot assign tags: %w", err)
+			if errors.Is(err, store.ErrInvalidSkill) {
+				return nil, true, fmt.Errorf("cannot assign tags: %w", err)
+			}
+			return nil, true, mcpStoreError(err)
 		}
 		return s.mcpGetSkill(ctx, args.ID, 0)
 	case "archive_skill":

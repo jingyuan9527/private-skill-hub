@@ -20,7 +20,13 @@ state on the server.
   authentication.
 - Missing, malformed, unknown and revoked keys all receive the same
   `401 Unauthorized` response.
-- Request body limit: 2 MiB.
+- Request body limit: derived from the configured import limits so the JSON
+  envelope can carry any attachment the Skill validation accepts:
+  `1.5 × max(SKILLS_IMPORT_MAX_FILE_BYTES, SKILLS_IMPORT_MAX_TOTAL_BYTES) + 2 MiB`,
+  with a 4 MiB minimum. With the defaults (10 MiB per file, 50 MiB total) the
+  MCP body cap is 77 MiB. Requests above the cap receive `413 Payload Too Large`;
+  attachments that fit the body but exceed the per-file/total/count limits return
+  an MCP tool error (`isError: true`) without changing the Skill.
 
 If the instance runs with `SKILLS_LOCAL_HTTP=1` (local acceptance only),
 plain `http://127.0.0.1:<port>/mcp` is allowed.
@@ -93,6 +99,11 @@ Skill revision returned by a prior read. If either is stale the call fails
 with a conflict tool error and changes nothing. This is the Agent-side
 equivalent of the browser's optimistic concurrency check.
 
+`update_skill` checks `expectedVersion` and `expectedRevision` in the same
+transaction as the write. Even a request that would only delete tags or
+attachments, or rewrite markdown/metadata, is rejected on stale input, so a
+slower Agent cannot clobber a concurrent edit or resurrect deleted content.
+
 ### Organization and state
 
 | Tool | Arguments |
@@ -100,13 +111,19 @@ equivalent of the browser's optimistic concurrency check.
 | `list_categories` | optional `includeInactive` |
 | `create_category` | `name` |
 | `stop_category` | `name` (cannot disable a category used by an active Skill) |
-| `move_skill_category` | `id`, `category` |
+| `move_skill_category` | `id`, `category`, `expectedRevision` (a fresh revision is required; stale input returns a conflict) |
 | `list_tags` | optional `includeInactive` |
 | `create_tag` | `name` |
 | `stop_tag` | `name` (cannot disable a tag used by an active Skill) |
-| `assign_skill_tags` | `id`, `tags[]` (complete replacement set) |
+| `assign_skill_tags` | `id`, `tags[]` (complete replacement set), `expectedRevision` (a fresh revision is required; stale input returns a conflict) |
 | `archive_skill` | `id`, `expectedRevision` (archive revokes share links) |
 | `unarchive_skill` | `id`, `expectedRevision` |
+
+Every write that targets an existing Skill (`update_skill`,
+`restore_skill_version`, `move_skill_category`, `assign_skill_tags`,
+`archive_skill`, `unarchive_skill`) requires `expectedRevision` from a prior
+read and increments the revision exactly once on success. A stale revision
+never mutates the Skill.
 
 ### Attachments
 

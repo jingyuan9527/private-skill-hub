@@ -293,6 +293,95 @@ func (s *Store) RestoreMCP(ctx context.Context, id string, sourceVersion, expect
 	return Skill{ID: id, Version: nextVersion, Revision: currentRevision + 1, Source: mcpSourceName}, nil
 }
 
+// MoveSkillCategoryMCP moves an active Skill to another active category only
+// if its revision still matches expectedRevision. On success the Skill
+// revision is incremented exactly once.
+func (s *Store) MoveSkillCategoryMCP(ctx context.Context, skillID, category string, expectedRevision int) error {
+	category = strings.TrimSpace(category)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var revision int
+	var archivedAt sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT revision, archived_at FROM skills WHERE id = ?`, skillID).Scan(&revision, &archivedAt); err != nil {
+		return err
+	}
+	if archivedAt.Valid {
+		return sql.ErrNoRows
+	}
+	if revision != expectedRevision {
+		return ErrVersionConflict
+	}
+	categoryID, err := categoryIDForName(ctx, tx, category)
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE skills SET category = ?, category_id = ?, revision = revision + 1 WHERE id = ? AND revision = ?`, category, categoryID, skillID, expectedRevision)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrVersionConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// SetSkillTagsMCP replaces the complete tag set of an active Skill only if
+// its revision still matches expectedRevision. On success the Skill revision
+// is incremented exactly once.
+func (s *Store) SetSkillTagsMCP(ctx context.Context, skillID string, names []string, expectedRevision int, now time.Time) error {
+	normalized := normalizeTagNames(names)
+	for _, name := range normalized {
+		if len([]rune(name)) > 80 {
+			return fmt.Errorf("%w: tag name is too long", ErrInvalidSkill)
+		}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var revision int
+	var archivedAt sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT revision, archived_at FROM skills WHERE id = ?`, skillID).Scan(&revision, &archivedAt); err != nil {
+		return err
+	}
+	if archivedAt.Valid {
+		return sql.ErrNoRows
+	}
+	if revision != expectedRevision {
+		return ErrVersionConflict
+	}
+	timestamp := now.UTC().Format(time.RFC3339Nano)
+	if err := applyMCPTags(ctx, tx, skillID, normalized, timestamp); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE skills SET revision = revision + 1 WHERE id = ? AND revision = ?`, skillID, expectedRevision)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrVersionConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
+}
+
 func firstNonEmpty(candidates ...string) string {
 	for _, candidate := range candidates {
 		if candidate != "" {
