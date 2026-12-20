@@ -57,8 +57,8 @@ func TestUpgradeFromSchema21CreatesCompleteInternalSnapshotAndPreservesData(t *t
 	}
 	snapshotDir := snapshotDirs[0]
 	manifest := verifySnapshotDirectory(t, snapshotDir)
-	if manifest.FromSchemaVersion != 21 || manifest.ToSchemaVersion != 22 {
-		t.Fatalf("snapshot schema transition = %d -> %d, want 21 -> 22", manifest.FromSchemaVersion, manifest.ToSchemaVersion)
+	if manifest.FromSchemaVersion != 21 || manifest.ToSchemaVersion != 23 {
+		t.Fatalf("snapshot schema transition = %d -> %d, want 21 -> 23", manifest.FromSchemaVersion, manifest.ToSchemaVersion)
 	}
 
 	snapshotDB, err := sql.Open("sqlite", filepath.Join(snapshotDir, "snapshot.db"))
@@ -97,8 +97,8 @@ func TestUpgradeFromSchema21CreatesCompleteInternalSnapshotAndPreservesData(t *t
 	if err := liveDB.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&liveSchema); err != nil {
 		t.Fatalf("read upgraded schema version: %v", err)
 	}
-	if liveSchema != 22 {
-		t.Fatalf("live schema version after upgrade = %d, want 22", liveSchema)
+	if liveSchema != 23 {
+		t.Fatalf("live schema version after upgrade = %d, want 23", liveSchema)
 	}
 	var dataFormat int
 	if err := liveDB.QueryRow(`SELECT data_format FROM repository WHERE singleton = 1`).Scan(&dataFormat); err != nil {

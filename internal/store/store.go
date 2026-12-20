@@ -173,6 +173,14 @@ var migrations = []string{
 		FOREIGN KEY (skill_id, version_number) REFERENCES skill_versions(skill_id, number) ON DELETE CASCADE
 	);`,
 	`ALTER TABLE repository ADD COLUMN data_format INTEGER NOT NULL DEFAULT 2;`,
+	`CREATE TABLE mcp_keys (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		key_hash TEXT NOT NULL UNIQUE,
+		created_at TEXT NOT NULL,
+		last_used_at TEXT NOT NULL DEFAULT '',
+		revoked_at TEXT NOT NULL DEFAULT ''
+	);`,
 }
 
 func (s *Store) currentSchemaVersion(ctx context.Context) (int, error) {

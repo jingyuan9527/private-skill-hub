@@ -52,6 +52,9 @@ func (s *Server) appRoutes() {
 	s.mux.HandleFunc("POST /api/app/backup/export", s.requireCSRF(s.appExportBackup))
 	s.mux.HandleFunc("POST /api/app/backup/restore", s.requireBackupForm(s.appRestoreBackup))
 	s.mux.HandleFunc("POST /api/app/logout", s.requireCSRF(s.appLogout))
+	s.mux.HandleFunc("GET /api/app/mcp/keys", s.requireSession(s.appListMCPKeys))
+	s.mux.HandleFunc("POST /api/app/mcp/keys", s.requireCSRF(s.appCreateMCPKey))
+	s.mux.HandleFunc("POST /api/app/mcp/keys/{id}/revoke", s.requireCSRF(s.appRevokeMCPKey))
 }
 
 const appIndexPlaceholder = "SKILL_HUB_APP_INDEX"
