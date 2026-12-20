@@ -80,8 +80,12 @@ run_app() {
 
 login_and_csrf() {
   local base="$1" jar="$2" response="$3"
-  curl --fail --silent --cookie-jar "$jar" --data-urlencode "password=$PASSWORD" \
-    -o "$response" -X POST "$base/login"
+  local status
+  status=$(curl --fail --silent --cookie-jar "$jar" --data-urlencode "password=$PASSWORD" \
+    -o "$response" --write-out '%{http_code}' -X POST "$base/login")
+  if [[ "$status" == "303" ]]; then
+    curl --fail --silent --cookie "$jar" --cookie-jar "$jar" -o "$response" "$base/app"
+  fi
   sed -n 's/.*<meta name="csrf-token" content="\([^"]*\)">.*/\1/p' "$response" | head -1
 }
 
