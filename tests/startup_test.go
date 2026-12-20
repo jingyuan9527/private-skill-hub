@@ -40,6 +40,28 @@ func TestConfiguredApplicationServesLoginPage(t *testing.T) {
 	if !strings.Contains(string(body), `type="password"`) {
 		t.Fatalf("login page does not contain a password form; body: %s", body)
 	}
+	lowerBody := strings.ToLower(string(body))
+	for _, expected := range []string{`name="viewport"`, `id="password"`, `for="password"`, `/login/assets/login.css`, "skill vault"} {
+		if !strings.Contains(lowerBody, expected) {
+			t.Fatalf("login page lacks %q: %s", expected, body)
+		}
+	}
+
+	style, err := http.Get(baseURL + "/login/assets/login.css")
+	if err != nil {
+		t.Fatalf("GET login stylesheet: %v", err)
+	}
+	defer style.Body.Close()
+	if style.StatusCode != http.StatusOK || !strings.HasPrefix(style.Header.Get("Content-Type"), "text/css") {
+		t.Fatalf("login stylesheet status = %d, Content-Type = %q", style.StatusCode, style.Header.Get("Content-Type"))
+	}
+	styleBody, err := io.ReadAll(style.Body)
+	if err != nil {
+		t.Fatalf("read login stylesheet: %v", err)
+	}
+	if !strings.Contains(string(styleBody), "prefers-reduced-motion") || !strings.Contains(string(styleBody), "input:focus") {
+		t.Fatalf("login stylesheet does not include focus and reduced-motion treatment")
+	}
 }
 
 func TestLoginWithConfiguredPasswordGrantsManagementAccess(t *testing.T) {
@@ -64,8 +86,8 @@ func TestLoginWithConfiguredPasswordGrantsManagementAccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read management page: %v", err)
 	}
-	if !strings.Contains(string(body), "私人 Skill 仓库") {
-		t.Fatalf("successful login does not show the management page; body: %s", body)
+	if !strings.Contains(string(body), "Skill Vault") || !strings.Contains(string(body), "/app/assets/") {
+		t.Fatalf("successful login does not show the Skill Vault management shell; body: %s", body)
 	}
 
 	management, err := client.Get(baseURL + "/")
@@ -405,6 +427,18 @@ func postLogin(t *testing.T, client *http.Client, baseURL, password string) *htt
 	if err != nil {
 		t.Fatalf("POST /login: %v", err)
 	}
+	if response.StatusCode != http.StatusSeeOther || response.Header.Get("Location") != "/app" {
+		return response
+	}
+	_ = response.Body.Close()
+	request, err := http.NewRequest(http.MethodGet, baseURL+"/app", nil)
+	if err != nil {
+		t.Fatalf("create login landing request: %v", err)
+	}
+	response, err = client.Do(request)
+	if err != nil {
+		t.Fatalf("GET /app after login: %v", err)
+	}
 	return response
 }
 
@@ -519,8 +553,8 @@ func TestSessionCookieIsSecureAndExpires(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read login response: %v", err)
 	}
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("HTTPS login status = %d, want 200; body: %s", response.StatusCode, body)
+	if response.StatusCode != http.StatusSeeOther || response.Header.Get("Location") != "/app" {
+		t.Fatalf("HTTPS login status = %d, Location = %q, want 303 to /app; body: %s", response.StatusCode, response.Header.Get("Location"), body)
 	}
 
 	var session *http.Cookie

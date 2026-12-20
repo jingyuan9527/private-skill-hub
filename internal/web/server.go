@@ -70,6 +70,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.health)
 	s.mux.HandleFunc("GET /version", s.buildVersion)
 	s.mux.HandleFunc("GET /login", s.loginPage)
+	s.mux.HandleFunc("GET /login/assets/login.css", s.loginStylesheet)
 	s.mux.HandleFunc("POST /login", s.login)
 	s.mux.HandleFunc("POST /logout", s.requireCSRF(s.logout))
 	s.mux.HandleFunc("GET /api/repository", s.requireSession(s.repository))
@@ -136,12 +137,41 @@ func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = io.WriteString(w, `<!doctype html>
 <html lang="zh-CN">
+<head>
 <meta charset="utf-8">
-<title>登录私人 Skill 仓库</title>
-<form method="post" action="/login">
-<label>访问密码 <input type="password" name="password" autocomplete="current-password" required></label>
-<button type="submit">登录</button>
-</form>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · Skill Vault</title>
+<link rel="stylesheet" href="/login/assets/login.css">
+</head>
+<body>
+<section class="story" aria-label="Skill Vault 私人知识工作台">
+  <div class="brand"><span class="brand-mark" aria-hidden="true">S</span><div>Skill Vault<small>PRIVATE KNOWLEDGE WORKSPACE</small></div></div>
+  <div class="copy">
+    <div class="kicker">YOUR PRIVATE, DISTILLED</div>
+    <h1>把值得复用的能力，收进一座自己的图书馆。</h1>
+    <p>分类、版本、分享与备份，都在一处清晰可见。你的 Skill 只保存在自己的部署里，始终由你掌控。</p>
+    <div class="principles"><span class="principle">本地私有存储</span><span class="principle">完整历史快照</span><span class="principle">可撤销分享</span></div>
+  </div>
+  <footer class="story-foot"><span>单机部署</span><span>SQLite + 文件卷</span><span>加密备份</span></footer>
+</section>
+<main class="access">
+  <section class="card" aria-labelledby="login-title">
+    <div class="eyebrow">SECURE ACCESS</div>
+    <h2 id="login-title">回到你的工作台</h2>
+    <p>输入管理员访问密码，继续管理你的私人 Skill 仓库。</p>
+    <form method="post" action="/login">
+      <label class="field-label" for="password">访问密码</label>
+      <div class="field">
+        <svg class="field-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+        <input id="password" name="password" type="password" autocomplete="current-password" placeholder="输入访问密码" required autofocus>
+      </div>
+      <button type="submit">登录工作台 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+    </form>
+    <div class="trust"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3 20 6v6c0 5-3.4 8-8 9-4.6-1-8-4-8-9V6Z"/><path d="m8.5 12 2.2 2.2 4.8-5"/></svg><span>此密码仅通过部署环境提供，不会写入数据库、日志或备份。</span></div>
+    <div class="foot">SKILL VAULT / PRIVATE EDITION</div>
+  </section>
+</main>
+</body>
 </html>`)
 }
 
@@ -176,30 +206,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "访问密码不正确", http.StatusUnauthorized)
 		return
 	}
-	raw, csrfToken, expires, err := s.sessions.create()
+	raw, _, expires, err := s.sessions.create()
 	if err != nil {
 		http.Error(w, "无法创建会话", http.StatusInternalServerError)
 		return
 	}
 	http.SetCookie(w, s.sessionCookie(raw, expires))
-	skills, err := s.store.ListSkills(r.Context())
-	if err != nil {
-		http.Error(w, "无法读取 Skill 列表", http.StatusInternalServerError)
-		return
-	}
-	categories, err := s.store.Categories(r.Context(), false)
-	if err != nil {
-		http.Error(w, "无法读取分类", http.StatusInternalServerError)
-		return
-	}
-	tags, err := s.store.Tags(r.Context(), false)
-	if err != nil {
-		http.Error(w, "无法读取标签", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, managementDocument(csrfToken, skills, categories, tags, "", "", ""))
+	http.Redirect(w, r, "/app", http.StatusSeeOther)
 }
 
 func (s *Server) clientKey(r *http.Request) string {
@@ -1805,7 +1818,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		policy := "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
-		if r.URL.Path == "/app" || strings.HasPrefix(r.URL.Path, "/app/") {
+		if r.URL.Path == "/app" || strings.HasPrefix(r.URL.Path, "/app/") || r.URL.Path == "/login" || r.URL.Path == "/login/assets/login.css" {
 			policy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 		}
 		w.Header().Set("Content-Security-Policy", policy)

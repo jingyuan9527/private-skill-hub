@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Archive, ArrowLeft, BookOpen, Check, ChevronRight, CircleAlert, CircleCheck,
@@ -29,7 +29,10 @@ const api = {
 }
 
 function App() {
-  const [view, setView] = useState(() => location.pathname.replace(/^\/app\/?/, '') || 'overview')
+  const [view, setView] = useState(() => {
+    const route = location.pathname.replace(/^\/app\/?/, '') || 'overview'
+    return route.startsWith('skill/') ? 'skill' : route
+  })
   const [skills, setSkills] = useState([])
   const [archived, setArchived] = useState([])
   const [categories, setCategories] = useState([])
@@ -71,6 +74,16 @@ function App() {
 
   useEffect(() => { reload() }, [query, category, tag])
   useEffect(() => { setMobileNav(false) }, [view])
+  useEffect(() => {
+    const match = location.pathname.match(/^\/app\/skill\/([^/]+)$/)
+    if (match) openSkill(match[1])
+  }, [])
+  useEffect(() => {
+    if (!mobileNav) return
+    function closeOnEscape(event) { if (event.key === 'Escape') setMobileNav(false) }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [mobileNav])
 
   function go(next) {
     setView(next)
@@ -84,6 +97,7 @@ function App() {
       const detail = await api.get(`/api/app/skills/${id}`)
       setSelected({ ...detail, mode: 'detail' })
       setView('skill')
+      history.replaceState({}, '', `/app/skill/${detail.id}`)
     } catch (err) { setError(err.message) }
   }
 
@@ -120,36 +134,37 @@ function App() {
 
   return (
     <div className="app-shell">
-      <aside className={`sidebar ${mobileNav ? 'open' : ''}`}>
+      <a className="skip-link" href="#main-content">跳到主要内容</a>
+      {mobileNav && <button className="nav-scrim" aria-label="关闭导航" onClick={() => setMobileNav(false)} />}
+      <aside id="primary-sidebar" className={`sidebar ${mobileNav ? 'open' : ''}`} aria-label="主导航">
         <div className="brand">
           <div className="brand-mark"><BookOpen size={19} /></div>
           <div><strong>Skill Vault</strong><span>PRIVATE KNOWLEDGE</span></div>
         </div>
         <div className="workspace-label">我的空间</div>
-        <nav className="primary-nav">
+        <nav className="primary-nav" aria-label="工作区导航">
           {navItems.map(([key, Icon, label, count]) => (
-            <button key={key} className={view === key ? 'active' : ''} onClick={() => go(key)}>
-              <Icon size={17} /><span>{label}</span>{count !== undefined && <em>{count}</em>}
+            <button key={key} className={view === key ? 'active' : ''} aria-current={view === key ? 'page' : undefined} onClick={() => go(key)}>
+              <Icon size={17} aria-hidden="true" /><span>{label}</span>{count !== undefined && <em>{count}</em>}
             </button>
           ))}
         </nav>
         <div className="sidebar-bottom">
           <div className="secure-note"><Lock size={15} /><div><strong>私有仓库</strong><span>仅限你访问</span></div></div>
           <button className="profile" onClick={() => api.send('/api/app/logout', 'POST', {}).then(() => location.assign('/login'))}>
-            <div className="avatar">A</div><div><strong>管理员</strong><span>本地实例</span></div><LogOut size={16} />
+            <div className="avatar">A</div><div><strong>管理员</strong><span>本地实例</span></div><LogOut size={16} aria-hidden="true" />
           </button>
         </div>
       </aside>
 
-      <main className="main">
+      <main className="main" id="main-content" tabIndex="-1">
         <header className="topbar">
-          <button className="mobile-menu" aria-label="打开导航" onClick={() => setMobileNav(v => !v)}><MoreHorizontal size={22} /></button>
+          <button className="mobile-menu" aria-label="打开导航" aria-controls="primary-sidebar" aria-expanded={mobileNav} onClick={() => setMobileNav(v => !v)}><MoreHorizontal size={22} aria-hidden="true" /></button>
           {view === 'skill' && selected ? (
             <div className="breadcrumb"><button onClick={() => { go('overview'); }}><ArrowLeft size={16} /> 全部 Skill</button><ChevronRight size={14} /><span>{selected.name}</span></div>
           ) : <div className="breadcrumb"><span>私人 Skill 仓库</span></div>}
           <div className="top-actions">
-            <span className="status-pill"><span className="dot" /> 已连接</span>
-            <button className="icon-btn" aria-label="帮助" title="帮助"><CircleAlert size={18} /></button>
+            <span className="status-pill"><span className="dot" aria-hidden="true" /> 本地实例</span>
           </div>
         </header>
 
@@ -163,7 +178,7 @@ function App() {
         />}
         {view === 'create' && <SkillForm categories={categories} onCancel={() => go('overview')} onSubmit={async data => {
           const skill = await mutate(() => api.send('/api/app/skills', 'POST', data), 'Skill 已创建')
-          setSelected({ ...skill, mode: 'detail' }); setView('skill')
+          setSelected({ ...skill, mode: 'detail' }); setView('skill'); history.replaceState({}, '', `/app/skill/${skill.id}`)
         }} busy={busy} />}
         {view === 'skill' && selected && <SkillDetail
           skill={selected} categories={categories} tags={tags} busy={busy}
@@ -181,10 +196,23 @@ function App() {
 }
 
 function Overview({ skills, categories, tags, loading, query, setQuery, category, setCategory, tag, setTag, onSearch, onOpen, onNew, onImport, onOrganize }) {
+  const searchRef = useRef(null)
+  useEffect(() => {
+    function focusSearch(event) {
+      const target = event.target
+      const typing = target instanceof HTMLElement && (target.closest('input, textarea, select, [contenteditable="true"]'))
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k' && !typing) {
+        event.preventDefault()
+        searchRef.current?.focus()
+      }
+    }
+    window.addEventListener('keydown', focusSearch)
+    return () => window.removeEventListener('keydown', focusSearch)
+  }, [])
   return <div className="page">
     <section className="hero-row">
-      <div><p className="eyebrow">LIBRARY</p><h1>我的 Skill 库</h1><p className="subtitle">集中收纳、整理并分享你的私人 AI 能力。</p></div>
-      <div className="hero-actions"><button className="btn secondary" onClick={onImport}><Import size={16} /> 导入 Skill</button><button className="btn primary" onClick={onNew}><Plus size={17} /> 新建 Skill</button></div>
+      <div><p className="eyebrow">LIBRARY / WORKSPACE</p><h1>我的 Skill 库</h1><p className="subtitle">把值得复用的能力集中收好，随时查找、下载或分享。</p></div>
+      <div className="hero-actions"><button className="btn secondary" onClick={onImport}><Import size={16} aria-hidden="true" /> 导入 Skill</button><button className="btn primary" onClick={onNew}><Plus size={17} aria-hidden="true" /> 新建 Skill</button></div>
     </section>
     <section className="stat-row">
       <Stat icon={Layers} label="活跃 Skill" value={skills.length} hint="当前可用" tone="blue" />
@@ -192,7 +220,7 @@ function Overview({ skills, categories, tags, loading, query, setQuery, category
       <Stat icon={Tag} label="标签" value={tags.filter(t => t.active).length} hint="灵活组织" tone="amber" />
     </section>
     <section className="toolbar">
-      <form className="searchbox" onSubmit={onSearch}><Search size={17} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索名称、简介、标签、正文或附件名…" aria-label="搜索 Skill" /><kbd>⌘ K</kbd></form>
+      <form className="searchbox" onSubmit={onSearch}><Search size={17} aria-hidden="true" /><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索名称、简介、标签、正文或附件名…" aria-label="搜索 Skill" /><kbd>Ctrl K</kbd></form>
       <select aria-label="筛选主分类" value={category} onChange={e => setCategory(e.target.value)}><option value="">全部分类</option>{categories.filter(c => c.active).map(c => <option key={c.id} value={c.name}>{c.name}</option>)}</select>
       <select aria-label="筛选标签" value={tag} onChange={e => setTag(e.target.value)}><option value="">全部标签</option>{tags.filter(t => t.active).map(t => <option key={t.id} value={t.name}>{t.name}</option>)}</select>
       <button className="btn secondary compact" onClick={onOrganize}><ListFilter size={15} /> 管理分类</button>
@@ -208,8 +236,9 @@ function Stat({ icon: Icon, label, value, hint, tone }) {
 }
 
 function SkillCard({ skill, onOpen }) {
-  return <article className="skill-card" onClick={onOpen}>
-    <div className="card-top"><div className="skill-glyph"><FileText size={20} /></div><span className="category-chip">{skill.category}</span><button className="ghost-icon" aria-label={`打开 ${skill.name}`}><ChevronRight size={18} /></button></div>
+  function openFromKeyboard(event) { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen() } }
+  return <article className="skill-card" role="button" tabIndex="0" aria-label={`打开 ${skill.name}`} onClick={onOpen} onKeyDown={openFromKeyboard}>
+    <div className="card-top"><div className="skill-glyph"><FileText size={20} aria-hidden="true" /></div><span className="category-chip">{skill.category}</span><span className="ghost-icon" aria-hidden="true"><ChevronRight size={18} /></span></div>
     <h3>{skill.name}</h3><p>{skill.summary}</p>
     <div className="tag-list">{skill.tags?.slice(0, 3).map(tag => <span key={tag}><Tag size={12} />{tag}</span>)}{skill.tags?.length > 3 && <span className="more-tags">+{skill.tags.length - 3}</span>}</div>
     <div className="card-foot"><span><Clock size={13} /> v{skill.version}</span><span className="source-label">{skill.source === 'web' ? '网页创建' : skill.source}</span></div>
@@ -227,8 +256,8 @@ function SkillDetail({ skill, categories, tags, busy, onBack, onRefresh, onMutat
   const [createdLink, setCreatedLink] = useState('')
 
   useEffect(() => { document.title = `${skill.name} · Skill Vault`; return () => { document.title = 'Skill Vault' } }, [skill.name])
-  async function loadShares() { setShares(await api.get(`/api/app/skills/${skill.id}/shares`)) }
-  async function loadVersions() { setVersions(await api.get(`/api/app/skills/${skill.id}/versions`)) }
+  async function loadShares() { const result = await api.get(`/api/app/skills/${skill.id}/shares`); setShares(result) }
+  async function loadVersions() { const result = await api.get(`/api/app/skills/${skill.id}/versions`); setVersions(result.versions || []) }
   useEffect(() => { if (tab === 'shares') { loadShares(); loadVersions() } if (tab === 'versions') loadVersions() }, [tab, skill.id])
 
   async function saveEdit(data) {
@@ -337,7 +366,14 @@ function FileBrowser({ skillId, version, onPreview }) {
 function PreviewModal({ preview, onClose }) {
   const [data, setData] = useState(null)
   useEffect(() => { api.get(`/api/app/skills/${preview.skillId}/versions/${preview.version}/files/${encodeURIComponent(preview.path)}`).then(setData) }, [preview])
-  return <div className="modal-backdrop" onClick={onClose}><div className="modal" onClick={e => e.stopPropagation()}><div className="panel-head"><h2>{preview.path}</h2><button className="icon-btn" onClick={onClose}><X size={19} /></button></div>{!data ? <div className="loading-line">加载预览…</div> : data.kind === 'image' ? <img className="attachment-image" src={data.dataUrl} alt={preview.path} /> : data.kind === 'text' ? <pre className="file-preview">{data.text}</pre> : <div className="empty small"><p>此文件类型不支持预览，可以下载完整 ZIP 查看。</p></div>}</div></div>
+  const closeRef = useRef(null)
+  useEffect(() => {
+    closeRef.current?.focus()
+    function closeOnEscape(event) { if (event.key === 'Escape') onClose() }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [onClose])
+  return <div className="modal-backdrop" role="presentation" onClick={onClose}><div className="modal" role="dialog" aria-modal="true" aria-labelledby="preview-title" onClick={e => e.stopPropagation()}><div className="panel-head"><h2 id="preview-title">{preview.path}</h2><button ref={closeRef} className="icon-btn" aria-label="关闭预览" onClick={onClose}><X size={19} aria-hidden="true" /></button></div>{!data ? <div className="loading-line">加载预览…</div> : data.kind === 'image' ? <img className="attachment-image" src={data.dataUrl} alt={preview.path} /> : data.kind === 'text' ? <pre className="file-preview">{data.text}</pre> : <div className="empty small"><p>此文件类型不支持预览，可以下载完整 ZIP 查看。</p></div>}</div></div>
 }
 
 function SharesPanel({ shares, versions, skill, newShare, setNewShare, createdLink, onCreate, onRevoke }) {
@@ -360,7 +396,7 @@ function ImportPanel({ categories, onBack, onMutate, onCreated }) {
   const [form, setForm] = useState({ name: '', summary: '', category: categories.find(c => c.active)?.name || '其他', mode: 'new' })
   const [duplicate, setDuplicate] = useState(null)
   async function scanSource(e) { e.preventDefault(); const data = new FormData(); if (kind === 'zip') { if (!archive) return; data.append('archive', archive) } else if (kind === 'github') data.append('github_url', githubUrl); else data.append('directory', directory); const result = await onMutate(() => api.send('/api/app/import/scan', 'POST', data)); setScan(result); setSelected(result.candidates[0]?.root || '') }
-  return <div className="page"><div className="section-heading"><div><p className="eyebrow">IMPORT</p><h1>导入 Skill</h1><p className="subtitle">先扫描候选，再选择真正要收进仓库的内容。</p></div><button className="btn secondary" onClick={onBack}><ArrowLeft size={16} /> 返回库</button></div><div className="import-layout"><section className="panel import-source"><h2>选择来源</h2><div className="segmented"><button className={kind === 'zip' ? 'active' : ''} onClick={() => setKind('zip')}><Upload size={15} /> ZIP 包</button><button className={kind === 'github' ? 'active' : ''} onClick={() => setKind('github')}><ExternalLink size={15} /> 公开 GitHub</button><button className={kind === 'directory' ? 'active' : ''} onClick={() => setKind('directory')}><FolderTree size={15} /> 本地目录</button></div><form onSubmit={scanSource}>{kind === 'zip' ? <label className="dropzone"><Upload size={25} /><strong>{archive ? archive.name : '选择 ZIP 文件'}</strong><span>支持包含多个 SKILL.md 候选的压缩包</span><input type="file" accept=".zip,application/zip" onChange={e => setArchive(e.target.files[0])} /></label> : kind === 'github' ? <label>公开 GitHub 仓库或目录地址<input value={githubUrl} onChange={e => setGithubUrl(e.target.value)} placeholder="https://github.com/owner/repo" required /></label> : <label>导入根目录下的相对目录<input value={directory} onChange={e => setDirectory(e.target.value)} placeholder="." /><small>部署时通过 SKILLS_IMPORT_ROOT 允许一个受控根目录。</small></label>}<button className="btn primary full"><Search size={16} /> 扫描候选</button></form><p className="hint"><ShieldCheck size={14} /> 不会执行包内脚本，并自动检查大小、路径和符号链接。</p></section><section className="panel import-result"><h2>候选 Skill</h2>{!scan ? <div className="empty small"><p>扫描后会在这里列出找到的 Skill。</p></div> : <><div className="candidate-list">{scan.candidates.map(c => <button key={c.root} className={selected === c.root ? 'selected' : ''} onClick={() => { setSelected(c.root); setForm(v => ({ ...v, name: c.name, summary: c.summary })); setDuplicate(null) }}><div className="skill-glyph"><FileText size={18} /></div><div><strong>{c.name}</strong><span>{c.root || '根目录'} · {c.files.length} 个文件</span></div>{selected === c.root && <Check size={17} />}</button>)}</div>{selected && <form className="skill-form import-confirm" onSubmit={async e => { e.preventDefault(); const data = new FormData(); data.append('scan', scan.scanId); data.append('candidate', selected); data.append('name', form.name); data.append('summary', form.summary); data.append('category', form.category); data.append('mode', form.mode); if (duplicate?.existing) data.append('existing', duplicate.existing); const result = await onMutate(() => api.send('/api/app/import', 'POST', data)); if (result.duplicate) { setDuplicate(result); return } await onCreated(result.id) }}><div className="form-row"><label>名称<input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required /></label><label>主分类<select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })}>{categories.filter(c => c.active).map(c => <option key={c.id} value={c.name}>{c.name}</option>)}</select></label></div><label>简介<textarea rows="2" value={form.summary} onChange={e => setForm({ ...form, summary: e.target.value })} /></label>{duplicate && <div className="duplicate-choice"><strong>发现同名 Skill</strong><span>请选择创建独立条目，或把这次内容追加为新版本。</span><select value={duplicate.existing || ''} onChange={e => { const existing = e.target.value; setDuplicate({ ...duplicate, existing }); setForm({ ...form, mode: existing ? 'version' : 'new' }) }}><option value="">新增为独立 Skill</option>{duplicate.matches.map(m => <option key={m.id} value={m.id}>追加到 {m.name}（v{m.version}）</option>)}</select></div>}<button className="btn primary"><Check size={16} /> {duplicate ? '确认导入方式' : '确认导入'}</button></form>}</>}</section></div></div>
+  return <div className="page"><div className="section-heading"><div><p className="eyebrow">IMPORT</p><h1>导入 Skill</h1><p className="subtitle">先扫描候选，再选择真正要收进仓库的内容。</p></div><button className="btn secondary" onClick={onBack}><ArrowLeft size={16} /> 返回库</button></div><div className="import-layout"><section className="panel import-source"><h2>选择来源</h2><div className="segmented"><button className={kind === 'zip' ? 'active' : ''} onClick={() => setKind('zip')}><Upload size={15} /> ZIP 包</button><button className={kind === 'github' ? 'active' : ''} onClick={() => setKind('github')}><ExternalLink size={15} /> 公开 GitHub</button><button className={kind === 'directory' ? 'active' : ''} onClick={() => setKind('directory')}><FolderTree size={15} /> 本地目录</button></div><form className={`import-source-form kind-${kind}`} onSubmit={scanSource}>{kind === 'zip' ? <label className="dropzone"><Upload size={25} /><strong>{archive ? archive.name : '选择 ZIP 文件'}</strong><span>支持包含多个 SKILL.md 候选的压缩包</span><input type="file" accept=".zip,application/zip" onChange={e => setArchive(e.target.files[0])} /></label> : kind === 'github' ? <label className="source-field"><span className="source-label"><ExternalLink size={14} aria-hidden="true" />公开 GitHub 仓库或目录地址</span><span className="source-input"><input id="github-import-url" type="url" value={githubUrl} onChange={e => setGithubUrl(e.target.value)} placeholder="https://github.com/owner/repo" autoComplete="url" spellCheck="false" required /><span className="source-input-hint">支持仓库根目录或 tree 子目录</span></span></label> : <label className="source-field"><span className="source-label"><FolderTree size={14} aria-hidden="true" />导入根目录下的相对目录</span><span className="source-input"><input id="local-import-directory" type="text" value={directory} onChange={e => setDirectory(e.target.value)} placeholder="./skills" autoComplete="off" spellCheck="false" /></span><small className="source-help">部署时通过 <code>SKILLS_IMPORT_ROOT</code> 允许一个受控根目录。</small></label>}<button className="btn primary full" type="submit"><Search size={16} /> 扫描候选</button></form><p className="hint"><ShieldCheck size={14} /> 不会执行包内脚本，并自动检查大小、路径和符号链接。</p></section><section className="panel import-result"><h2>候选 Skill</h2>{!scan ? <div className="empty small"><p>扫描后会在这里列出找到的 Skill。</p></div> : <><div className="candidate-list">{scan.candidates.map(c => <button key={c.root} className={selected === c.root ? 'selected' : ''} onClick={() => { setSelected(c.root); setForm(v => ({ ...v, name: c.name, summary: c.summary })); setDuplicate(null) }}><div className="skill-glyph"><FileText size={18} /></div><div><strong>{c.name}</strong><span>{c.root || '根目录'} · {c.files.length} 个文件</span></div>{selected === c.root && <Check size={17} />}</button>)}</div>{selected && <form className="skill-form import-confirm" onSubmit={async e => { e.preventDefault(); const data = new FormData(); data.append('scan', scan.scanId); data.append('candidate', selected); data.append('name', form.name); data.append('summary', form.summary); data.append('category', form.category); data.append('mode', form.mode); if (duplicate?.existing) data.append('existing', duplicate.existing); const result = await onMutate(() => api.send('/api/app/import', 'POST', data)); if (result.duplicate) { setDuplicate(result); return } await onCreated(result.id) }}><div className="form-row"><label>名称<input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required /></label><label>主分类<select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })}>{categories.filter(c => c.active).map(c => <option key={c.id} value={c.name}>{c.name}</option>)}</select></label></div><label>简介<textarea rows="2" value={form.summary} onChange={e => setForm({ ...form, summary: e.target.value })} /></label>{duplicate && <div className="duplicate-choice"><strong>发现同名 Skill</strong><span>请选择创建独立条目，或把这次内容追加为新版本。</span><select value={duplicate.existing || ''} onChange={e => { const existing = e.target.value; setDuplicate({ ...duplicate, existing }); setForm({ ...form, mode: existing ? 'version' : 'new' }) }}><option value="">新增为独立 Skill</option>{duplicate.matches.map(m => <option key={m.id} value={m.id}>追加到 {m.name}（v{m.version}）</option>)}</select></div>}<button className="btn primary"><Check size={16} /> {duplicate ? '确认导入方式' : '确认导入'}</button></form>}</>}</section></div></div>
 }
 
 function ArchivePanel({ skills, onBack, onMutate, onOpen }) {

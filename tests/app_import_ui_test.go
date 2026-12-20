@@ -8,9 +8,71 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 )
+
+func TestEmbeddedImportUIHasStyledGitHubAndDirectoryFields(t *testing.T) {
+	baseURL, _, _ := startApplication(t, testAccessPassword)
+	client := httpClient(t)
+	login := postLogin(t, client, baseURL, testAccessPassword)
+	_ = login.Body.Close()
+
+	shell, err := client.Get(baseURL + "/app")
+	if err != nil {
+		t.Fatalf("GET /app: %v", err)
+	}
+	shellBody, _ := io.ReadAll(shell.Body)
+	_ = shell.Body.Close()
+	if shell.StatusCode != http.StatusOK {
+		t.Fatalf("GET /app status = %d", shell.StatusCode)
+	}
+	match := regexp.MustCompile(`/app/assets/index-[A-Za-z0-9_-]+\.js`).Find(shellBody)
+	if len(match) == 0 {
+		t.Fatalf("embedded app has no JS bundle: %s", shellBody)
+	}
+	bundle, err := client.Get(baseURL + string(match))
+	if err != nil {
+		t.Fatalf("GET JS bundle: %v", err)
+	}
+	bundleBody, _ := io.ReadAll(bundle.Body)
+	_ = bundle.Body.Close()
+	if bundle.StatusCode != http.StatusOK || len(bundleBody) == 0 {
+		t.Fatalf("embedded JS bundle status = %d, bytes = %d", bundle.StatusCode, len(bundleBody))
+	}
+	compiled := string(bundleBody)
+	for _, expected := range []string{
+		`id:"github-import-url"`,
+		`id:"local-import-directory"`,
+		`import-source-form`,
+		`source-field`,
+		`source-input`,
+		`source-help`,
+	} {
+		if !strings.Contains(compiled, expected) {
+			t.Fatalf("embedded import UI is missing %q", expected)
+		}
+	}
+	cssMatch := regexp.MustCompile(`/app/assets/index-[A-Za-z0-9_-]+\.css`).Find(shellBody)
+	if len(cssMatch) == 0 {
+		t.Fatalf("embedded app has no CSS bundle: %s", shellBody)
+	}
+	styles, err := client.Get(baseURL + string(cssMatch))
+	if err != nil {
+		t.Fatalf("GET CSS bundle: %v", err)
+	}
+	styleBytes, _ := io.ReadAll(styles.Body)
+	_ = styles.Body.Close()
+	if styles.StatusCode != http.StatusOK {
+		t.Fatalf("embedded CSS bundle status = %d", styles.StatusCode)
+	}
+	for _, expected := range []string{".source-input input", ".source-help", ".source-input-hint"} {
+		if !strings.Contains(string(styleBytes), expected) {
+			t.Fatalf("embedded import stylesheet is missing %q", expected)
+		}
+	}
+}
 
 func TestAppImportScanReturnsFileNamesForUI(t *testing.T) {
 	baseURL, _, _ := startApplication(t, testAccessPassword)
