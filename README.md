@@ -32,9 +32,11 @@ go run ./cmd/skill-web
 ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
 ```
 
-完整步骤、反向代理要求、升级与回退见 [docs/deployment.md](docs/deployment.md)。`docker-compose.yml` 与 `docker run` 两种方式使用同一镜像和环境变量，任选其一。
+完整步骤、反向代理要求、升级与回退见 [docs/deployment.md](docs/deployment.md)。长期运行推荐 `docker-compose.yml`（默认带全套容器加固）；只想一条命令跑起来用下面的 `docker run` 最简版。
 
-先准备管理员密码文件（放在仓库外）。容器以 UID/GID `65532` 运行，而文件型 secret / 绑定挂载保留宿主机属主与权限，密码文件必须让 `65532` 可读（`root:root 0600` 会让容器启动失败）：
+### 方式一：Docker Compose（推荐）
+
+先准备管理员密码文件（放在仓库外）。容器以 UID/GID `65532` 运行，而文件型 secret 保留宿主机属主与权限，密码文件必须让 `65532` 可读（`root:root 0600` 会让容器启动失败）：
 
 ```sh
 sudo install -d -m 0750 -o root -g 65532 /etc/skill-hub
@@ -42,8 +44,6 @@ printf '%s\n' '<强密码>' | sudo tee /etc/skill-hub/access-password >/dev/null
 sudo chown root:65532 /etc/skill-hub/access-password
 sudo chmod 0640 /etc/skill-hub/access-password
 ```
-
-### 方式一：Docker Compose
 
 仓库根目录提供 `docker-compose.yml`。复制并编辑运维环境文件：
 
@@ -61,33 +61,30 @@ docker compose --env-file /etc/skill-hub/skill-hub.env up -d
 | `SKILLS_PUBLIC_BASE_URL` | 对外 HTTPS 源，例如 `https://skills.example.com` |
 | `SKILLS_TRUSTED_PROXIES` | 反向代理 IP 或 CIDR，填容器实际看到的代理对端地址；只信任真实代理地址 |
 | `SKILLS_ACCESS_PASSWORD_HOST_FILE` | 管理员密码文件的宿主机路径 |
-| `SKILLS_IMPORT_ROOT` | 容器内只读挂载的本地导入根目录 |
+| `SKILLS_IMPORT_ROOT` | 容器内只读挂载的本地导入根目录，默认 `/srv/skill-imports` |
 | `SKILLS_IMPORT_MAX_FILE_BYTES` / `SKILLS_IMPORT_MAX_TOTAL_BYTES` / `SKILLS_IMPORT_MAX_FILES` | 导入与 MCP 附件限制 |
 
 Compose 默认不发布宿主机端口，仅在 Compose 网络内 `expose: 8080`：代理容器接入同一网络时转发到 `http://skill-web:8080`；代理装在宿主机上时取消 `docker-compose.yml` 中 `ports` 两行注释（只绑定 `127.0.0.1:8080:8080`），并把 `SKILLS_TRUSTED_PROXIES` 设为该 Compose 网络的网关地址。
 
-### 方式二：docker run
+### 方式二：docker run（最简）
 
-与 `docker-compose.yml` 等价的独立命令：
+镜像已内置默认值：监听 `0.0.0.0:8080`、数据目录 `/data`、导入根目录 `/srv/skill-imports`、健康检查、非 root（UID/GID `65532`）。只需填 **密码、对外 HTTPS 地址、可信代理地址** 三个值：
 
 ```sh
 docker volume create skill-data
-docker run -d --name skill-vault \
-  --restart unless-stopped --read-only --security-opt no-new-privileges:true --cap-drop ALL \
-  --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+docker run -d --name skill-vault --restart unless-stopped \
   -p 127.0.0.1:8080:8080 -v skill-data:/data \
-  -v /srv/skill-imports:/srv/skill-imports:ro \
-  -v /etc/skill-hub/access-password:/run/secrets/skills_access_password:ro \
-  -e SKILLS_ACCESS_PASSWORD_FILE=/run/secrets/skills_access_password \
-  -e SKILLS_PUBLIC_BASE_URL=https://skills.example.com \
-  -e SKILLS_TRUSTED_PROXIES=172.17.0.1/32 \
-  -e SKILLS_IMPORT_ROOT=/srv/skill-imports \
+  -e SKILLS_ACCESS_PASSWORD='换成你的强密码' \
+  -e SKILLS_PUBLIC_BASE_URL='https://skills.example.com' \
+  -e SKILLS_TRUSTED_PROXIES='172.17.0.1/32' \
   ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
 ```
 
-`SKILLS_TRUSTED_PROXIES` 示例值按宿主机代理经回环端口转发的默认网桥网关给出，用 `docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'` 确认后再填，不要照抄。导入限制等其余变量与 Compose 相同。
+- `SKILLS_ACCESS_PASSWORD` 会出现在 `docker inspect` 中；长期运行请按方式一准备密码文件，改用 docs/deployment.md 中的加固版命令（挂到 `/run/secrets/skills_access_password` 即可，镜像已默认该路径）。
+- `SKILLS_TRUSTED_PROXIES` 示例值适用于宿主机代理经回环端口转发、使用默认 Docker 网桥的情况；用 `docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'` 确认后再填，代理在容器内或自定义网络时填实际代理 IP 或 CIDR。
+- 会话时长、导入限制等其余变量都有内置默认值，按需加 `-e` 覆盖；需要“服务器目录导入”时追加 `-v /srv/skill-imports:/srv/skill-imports:ro` 即可，无需再设置 `SKILLS_IMPORT_ROOT`。
 
-容器以 UID/GID `65532` 运行、只读根文件系统、无 Linux capabilities；Compose 默认不发布宿主机端口，`docker run` 示例只绑定 `127.0.0.1:8080`。由已有的 HTTPS 反向代理终止 TLS 并转发给容器，健康端点为 `/healthz`。
+Compose 默认开启只读根文件系统、`no-new-privileges`、丢弃全部 capabilities；最简 `docker run` 只保留镜像内置的非 root、监听、健康检查与 `/tmp`，需要同等加固时用 docs/deployment.md 的加固版命令。`docker run` 示例只绑定 `127.0.0.1:8080`，由已有的 HTTPS 反向代理终止 TLS 并转发给容器，健康端点为 `/healthz`。
 
 ## 功能总览
 

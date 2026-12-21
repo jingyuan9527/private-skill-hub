@@ -52,7 +52,7 @@ func Load() (Config, error) {
 		if passwordFile := strings.TrimSpace(os.Getenv("SKILLS_ACCESS_PASSWORD_FILE")); passwordFile != "" {
 			loaded, err := os.ReadFile(passwordFile)
 			if err != nil {
-				return Config{}, errors.New("SKILLS_ACCESS_PASSWORD_FILE could not be read")
+				return Config{}, fmt.Errorf("SKILLS_ACCESS_PASSWORD_FILE %q could not be read", passwordFile)
 			}
 			cfg.AccessPassword = strings.TrimSpace(string(loaded))
 		}

@@ -21,7 +21,9 @@ ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath \
     -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/skill-web ./cmd/skill-web
-RUN mkdir -p /out/data && chown 65532:65532 /out/data
+RUN mkdir -p /out/data /out/imports /out/tmp /out/secrets \
+    && chown 65532:65532 /out/data /out/imports \
+    && chmod 1777 /out/tmp
 
 FROM scratch
 
@@ -35,11 +37,16 @@ COPY --from=build /etc/passwd /etc/passwd
 COPY --from=build /etc/group /etc/group
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build --chown=65532:65532 /out/data /data
+COPY --from=build --chown=65532:65532 /out/imports /srv/skill-imports
+COPY --from=build /out/tmp /tmp
+COPY --from=build /out/secrets /run/secrets
 
 USER 65532:65532
 EXPOSE 8080
 ENV SKILLS_LISTEN_ADDR=0.0.0.0:8080 \
-    SKILLS_DATA_DIR=/data
+    SKILLS_DATA_DIR=/data \
+    SKILLS_IMPORT_ROOT=/srv/skill-imports \
+    SKILLS_ACCESS_PASSWORD_FILE=/run/secrets/skills_access_password
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD ["/app/skill-web", "-healthcheck"]
 ENTRYPOINT ["/app/skill-web"]

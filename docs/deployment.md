@@ -1,6 +1,6 @@
 # 单机部署（Docker Compose / docker run）
 
-受支持的生产形态：一台 Linux 宿主机、一个应用容器、一个持久化数据卷、一个已有的 HTTPS 反向代理。容器默认不发布宿主机端口，进程以 UID/GID `65532` 运行、只读根文件系统、无 Linux capabilities。
+受支持的生产形态：一台 Linux 宿主机、一个应用容器、一个持久化数据卷、一个已有的 HTTPS 反向代理。容器不发布宿主机端口，进程以 UID/GID `65532` 运行。
 
 镜像发布在公开 GHCR，无需登录即可拉取：
 
@@ -10,15 +10,15 @@ ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
 
 同时提供 `linux/amd64` 与 `linux/arm64`。生产环境请固定到发布标签或不可变 digest（`@sha256:...`），不要使用会浮动的 `latest`。
 
-两种部署方式（`docker-compose.yml` 与 `docker run`）使用同一镜像、同一组环境变量，任选其一。
+两种部署方式共用镜像内置默认值：监听 `0.0.0.0:8080`、数据目录 `/data`、导入根目录 `/srv/skill-imports`、密码文件默认路径 `/run/secrets/skills_access_password`、健康检查与非 root 用户 `65532:65532`。只有与环境相关的少数项需要按部署环境给出。
 
-## 1. 准备配置（两种方式通用）
+## 1. 准备配置
 
 ### 1.1 管理员密码文件
 
-在仓库之外创建密码文件，例如 `/etc/skill-hub/access-password`，内容为单行管理员密码加换行。
+Compose 与加固版 `docker run` 使用密码文件（最简 `docker run` 也可以直接用 `SKILLS_ACCESS_PASSWORD` 环境变量，见 3.1）。在仓库之外创建密码文件，例如 `/etc/skill-hub/access-password`，内容为单行管理员密码加换行。
 
-容器内进程以 UID/GID `65532` 运行，而 Compose 的 `file:` secret 和 `docker run -v` 都是**只读绑定挂载，会保留宿主机的属主与权限**，所以密码文件必须让 `65532` 可读（`root:root 0600` 会导致容器启动报 `SKILLS_ACCESS_PASSWORD_FILE could not be read`）：
+容器内进程以 UID/GID `65532` 运行，而 Compose 的 `file:` secret 和 `docker run -v` 都是**只读绑定挂载，会保留宿主机的属主与权限**，所以密码文件必须让 `65532` 可读（`root:root 0600` 会导致容器启动报 `SKILLS_ACCESS_PASSWORD_FILE "/run/secrets/skills_access_password" could not be read`）：
 
 ```sh
 sudo install -d -m 0750 -o root -g 65532 /etc/skill-hub
@@ -27,17 +27,19 @@ sudo chown root:65532 /etc/skill-hub/access-password
 sudo chmod 0640 /etc/skill-hub/access-password
 ```
 
-该文件只在启动时读取，不会写入数据库或镜像。若宿主机启用了 rootless Docker 或 userns-remap，容器内 `65532` 对应到宿主机的身份不同，按实际映射调整属主。
+该文件只在启动时读取，不会写入数据库或镜像。挂载到 `/run/secrets/skills_access_password` 即可：镜像已默认 `SKILLS_ACCESS_PASSWORD_FILE` 指向该路径，不需要额外设置环境变量。若宿主机启用了 rootless Docker 或 userns-remap，容器内 `65532` 对应到宿主机的身份不同，按实际映射调整属主。
 
 ### 1.2 服务器目录导入根目录（可选）
 
-`SKILLS_IMPORT_ROOT` 指向容器内只读挂载的本地导入根目录，用于“受控服务器目录”导入：
+镜像已默认 `SKILLS_IMPORT_ROOT=/srv/skill-imports` 并创建了空目录。需要“受控服务器目录”导入时，把宿主机目录只读挂载到该路径即可；不使用时无需挂载，功能为空列表。
 
 ```sh
 sudo install -d -m 0755 /srv/skill-imports
+# docker run 追加：-v /srv/skill-imports:/srv/skill-imports:ro
+# Compose 默认已把 ${SKILLS_IMPORT_HOST_ROOT:-/srv/skill-imports} 只读挂载到该路径
 ```
 
-不使用目录导入时可省略该挂载，并同步去掉 `SKILLS_IMPORT_ROOT`。
+想换容器内路径时再覆盖 `SKILLS_IMPORT_ROOT`。
 
 ### 1.3 运维环境文件（Compose 使用）
 
@@ -61,9 +63,9 @@ sudo chmod 0600 /etc/skill-hub/skill-hub.env
 | `SKILLS_SESSION_TTL` | 否 | 登录会话有效期（Go duration），默认 `12h` |
 | `SKILLS_GITHUB_API_BASE` | 否 | 覆盖 GitHub API 基地址，仅在代理或测试场景使用 |
 
-生产环境不要设置 `SKILLS_LOCAL_HTTP=1`：非本地 HTTP 模式强制要求 HTTPS 的 `SKILLS_PUBLIC_BASE_URL` 与 `SKILLS_TRUSTED_PROXIES`，并拒绝未经可信代理转发的请求。
+这些变量同样适用于 `docker run -e`；镜像内置的默认值见第 3 节。生产环境不要设置 `SKILLS_LOCAL_HTTP=1`：非本地 HTTP 模式强制要求 HTTPS 的 `SKILLS_PUBLIC_BASE_URL` 与 `SKILLS_TRUSTED_PROXIES`，并拒绝未经可信代理转发的请求。
 
-## 2. 方式一：Docker Compose
+## 2. 方式一：Docker Compose（推荐长期运行）
 
 Compose 文件为仓库根目录的 `docker-compose.yml`，默认行为与安全约束都写在其中：只读根文件系统、`no-new-privileges`、丢弃全部 capabilities、`/tmp` 仅 16 MiB tmpfs、`/data` 使用命名卷 `skill-data`、导入目录只读挂载、不发布宿主机端口（仅 `expose: 8080`）。
 
@@ -106,13 +108,54 @@ docker network inspect <项目名>_default --format '{{(index .IPAM.Config 0).Ga
 
 ## 3. 方式二：docker run
 
-与 `docker-compose.yml` 等价的独立命令。镜像已内置 `USER 65532:65532`、`ENTRYPOINT ["/app/skill-web"]`、默认 `SKILLS_DATA_DIR=/data` 与 `SKILLS_LISTEN_ADDR=0.0.0.0:8080`，无需重复指定。
+镜像已内置以下默认值，命令行里不需要重复指定，按需用 `-e` 覆盖即可：
+
+| 配置 | 镜像默认值 | 说明 |
+| --- | --- | --- |
+| 监听地址 `SKILLS_LISTEN_ADDR` | `0.0.0.0:8080` | 容器内端口，用 `-p` 按需发布 |
+| 数据目录 `SKILLS_DATA_DIR` | `/data` | 挂载命名卷或宿主机目录持久化 |
+| 导入根目录 `SKILLS_IMPORT_ROOT` | `/srv/skill-imports` | 挂载宿主机目录后即可用于目录导入 |
+| 密码文件 `SKILLS_ACCESS_PASSWORD_FILE` | `/run/secrets/skills_access_password` | 挂载密码文件到该路径即可；`SKILLS_ACCESS_PASSWORD` 优先级更高 |
+| 导入限制 | 10 MiB / 50 MiB / 1000 个 | 用 `SKILLS_IMPORT_MAX_FILE_BYTES`、`SKILLS_IMPORT_MAX_TOTAL_BYTES`、`SKILLS_IMPORT_MAX_FILES` 覆盖 |
+| 会话有效期 `SKILLS_SESSION_TTL` | `12h` | Go duration 格式 |
+| 运行用户 / 健康检查 | `65532:65532` / `/app/skill-web -healthcheck` | 镜像内置，无需传参 |
+
+除去必须的命名卷和端口映射，真正要自己填的环境变量只有 3 个：**管理员密码、`SKILLS_PUBLIC_BASE_URL`、`SKILLS_TRUSTED_PROXIES`**。
+
+### 3.1 最简命令（先跑通）
 
 ```sh
 docker volume create skill-data
 
-docker run -d \
-  --name skill-vault \
+docker run -d --name skill-vault --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v skill-data:/data \
+  -e SKILLS_ACCESS_PASSWORD='换成你的强密码' \
+  -e SKILLS_PUBLIC_BASE_URL='https://skills.example.com' \
+  -e SKILLS_TRUSTED_PROXIES='172.17.0.1/32' \
+  ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
+```
+
+- `-p 127.0.0.1:8080:8080` 只发布到宿主机回环地址，供宿主机反向代理转发。不要写成 `-p 8080:8080`，那会监听所有网卡。
+- `SKILLS_ACCESS_PASSWORD` 的值会出现在 `docker inspect` 和进程环境中，适合先跑通；长期运行请用 3.2 的密码文件方式。
+- `SKILLS_TRUSTED_PROXIES` 填容器实际看到的反向代理对端地址。宿主机代理经 `127.0.0.1:8080` 转发且使用默认 Docker 网桥时，通常是网桥网关 `172.17.0.1/32`，用下面的命令确认：
+
+  ```sh
+  docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'
+  ```
+
+  容器改用自定义网络（`--network`）时填该网络的网关；代理本身也是同网络容器时，填代理容器的固定 IP 或受控 CIDR。通过代理访问返回 403“仅接受受信任反向代理转发”时，先检查这个值。
+- 服务器目录导入：追加 `-v /srv/skill-imports:/srv/skill-imports:ro` 即可，默认导入根目录已是 `/srv/skill-imports`；想改容器内路径再加 `-e SKILLS_IMPORT_ROOT=/新路径`。
+- 其余默认值按需覆盖，例如 `-e SKILLS_SESSION_TTL=24h`、`-e SKILLS_IMPORT_MAX_FILE_BYTES=20971520`。
+- 数据卷 `skill-data` 首次挂载时会继承镜像内 `/data` 的属主 `65532:65532`；若改用宿主机目录绑定挂载，先 `chown 65532:65532 <目录>`。
+- 最简版省略了容器运行时加固参数（只读根文件系统、丢弃 capabilities 等），镜像仍以非 root 运行。长期公网部署建议用 3.2 加固版或第 2 节 Compose。
+
+### 3.2 生产加固版（推荐长期运行）
+
+```sh
+docker volume create skill-data
+
+docker run -d --name skill-vault \
   --restart unless-stopped \
   --read-only \
   --security-opt no-new-privileges:true \
@@ -120,33 +163,18 @@ docker run -d \
   --tmpfs /tmp:rw,noexec,nosuid,size=16m \
   -p 127.0.0.1:8080:8080 \
   -v skill-data:/data \
-  -v /srv/skill-imports:/srv/skill-imports:ro \
   -v /etc/skill-hub/access-password:/run/secrets/skills_access_password:ro \
-  -e SKILLS_ACCESS_PASSWORD_FILE=/run/secrets/skills_access_password \
-  -e SKILLS_PUBLIC_BASE_URL=https://skills.example.com \
-  -e SKILLS_TRUSTED_PROXIES=172.17.0.1/32 \
-  -e SKILLS_IMPORT_ROOT=/srv/skill-imports \
-  -e SKILLS_IMPORT_MAX_FILE_BYTES=10485760 \
-  -e SKILLS_IMPORT_MAX_TOTAL_BYTES=52428800 \
-  -e SKILLS_IMPORT_MAX_FILES=1000 \
+  -e SKILLS_PUBLIC_BASE_URL='https://skills.example.com' \
+  -e SKILLS_TRUSTED_PROXIES='172.17.0.1/32' \
   ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
 ```
 
-要点：
+- 密码文件按 1.1 准备；挂载到默认路径 `/run/secrets/skills_access_password` 即可，无需再传 `-e SKILLS_ACCESS_PASSWORD_FILE`；换宿主机路径只改 `-v` 左侧。
+- 只读根文件系统下 `/tmp` 需要可写（应用导入、备份上传会使用临时文件），`--tmpfs /tmp:...` 那行不要删。
+- 需要服务器目录导入时追加 `-v /srv/skill-imports:/srv/skill-imports:ro`，默认导入根目录已内置。
+- 端口映射、可信代理地址与数据卷说明同 3.1。
 
-- `-p 127.0.0.1:8080:8080` 只发布到宿主机回环地址，供宿主机反向代理转发。不要写成 `-p 8080:8080`，那会监听所有网卡。
-- 宿主机代理访问 `127.0.0.1:8080` 时，容器看到的对端地址是 Docker 默认网桥网关（通常是 `172.17.0.1`），用下面的命令确认后填入 `SKILLS_TRUSTED_PROXIES`：
-
-  ```sh
-  docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'
-  ```
-
-  如果容器改用自定义网络（`--network`），填该网络的网关；如果代理本身也是同一网络里的容器，直接把代理容器的固定 IP 或受控子网填进来，并且不要发布宿主机端口。
-- 数据卷 `skill-data` 首次挂载时会继承镜像内 `/data` 的属主 `65532:65532`，可直接写入。若改用宿主机目录绑定挂载，需先 `chown 65532:65532 <目录>`。
-- 密码文件必须满足 1.1 的权限要求。也可以用 `-e SKILLS_ACCESS_PASSWORD=...` 直接传密码，但值会出现在 `docker inspect` 和进程环境中，不推荐。
-- 不使用目录导入时，去掉 `-v /srv/skill-imports:...` 与 `-e SKILLS_IMPORT_ROOT=...` 两行。
-
-常用运维命令：
+### 3.3 常用运维命令
 
 ```sh
 docker ps --filter name=skill-vault
@@ -224,7 +252,7 @@ server {
 docker compose --env-file /etc/skill-hub/skill-hub.env up -d
 ```
 
-**docker run：**拉取新镜像，删除旧容器（数据在命名卷中不受影响），用新镜像标签重新执行第 3 节的 `docker run`：
+**docker run：**拉取新镜像，删除旧容器（数据在命名卷中不受影响），用新镜像标签重新执行原来的命令（3.1 最简版或 3.2 加固版）：
 
 ```sh
 docker pull ghcr.io/jingyuan9527/private-skill-hub:v0.3.0
