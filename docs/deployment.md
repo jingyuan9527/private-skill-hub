@@ -5,7 +5,7 @@
 镜像发布在公开 GHCR，无需登录即可拉取：
 
 ```text
-ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
+ghcr.io/jingyuan9527/private-skill-hub:v0.2.1
 ```
 
 同时提供 `linux/amd64` 与 `linux/arm64`。生产环境请固定到发布标签或不可变 digest（`@sha256:...`），不要使用会浮动的 `latest`。
@@ -52,9 +52,9 @@ sudo chmod 0600 /etc/skill-hub/skill-hub.env
 
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
-| `SKILLS_IMAGE` | Compose 必填 | 发布标签或不可变 digest，例如 `ghcr.io/jingyuan9527/private-skill-hub:v0.2.0` |
-| `SKILLS_PUBLIC_BASE_URL` | 是 | 对外 HTTPS 源，例如 `https://skills.example.com`；不得带路径、查询串或账号 |
-| `SKILLS_TRUSTED_PROXIES` | 是 | 反向代理 IP 或 CIDR（逗号分隔）；填容器实际看到的代理对端地址，见下文各方式说明 |
+| `SKILLS_IMAGE` | Compose 必填 | 发布标签或不可变 digest，例如 `ghcr.io/jingyuan9527/private-skill-hub:v0.2.1` |
+| `SKILLS_PUBLIC_BASE_URL` | 否 | 对外 HTTPS 源，例如 `https://skills.example.com`；不得带路径、查询串或账号。不填时按反向代理传入的 Host 与 `X-Forwarded-Proto` 生成分享链接 |
+| `SKILLS_TRUSTED_PROXIES` | 否 | 反向代理 IP 或 CIDR（逗号分隔），填容器实际看到的代理对端地址；不填时不校验转发来源，填写后其他来源一律 403 |
 | `SKILLS_ACCESS_PASSWORD_HOST_FILE` | Compose 必填 | 宿主机管理员密码文件路径，如 `/etc/skill-hub/access-password` |
 | `SKILLS_IMPORT_ROOT` | 否 | 容器内只读导入根目录，默认 `/srv/skill-imports` |
 | `SKILLS_IMPORT_MAX_FILE_BYTES` | 否 | 单文件上限，默认 `10485760`（10 MiB） |
@@ -63,7 +63,7 @@ sudo chmod 0600 /etc/skill-hub/skill-hub.env
 | `SKILLS_SESSION_TTL` | 否 | 登录会话有效期（Go duration），默认 `12h` |
 | `SKILLS_GITHUB_API_BASE` | 否 | 覆盖 GitHub API 基地址，仅在代理或测试场景使用 |
 
-这些变量同样适用于 `docker run -e`；镜像内置的默认值见第 3 节。生产环境不要设置 `SKILLS_LOCAL_HTTP=1`：非本地 HTTP 模式强制要求 HTTPS 的 `SKILLS_PUBLIC_BASE_URL` 与 `SKILLS_TRUSTED_PROXIES`，并拒绝未经可信代理转发的请求。
+这些变量同样适用于 `docker run -e`；镜像内置的默认值见第 3 节。生产环境不要设置 `SKILLS_LOCAL_HTTP=1`：非本地 HTTP 模式要求所有非回环健康检查请求携带 `X-Forwarded-Proto: https`，否则返回 403 “必须通过 HTTPS 入口访问”。`SKILLS_PUBLIC_BASE_URL` 与 `SKILLS_TRUSTED_PROXIES` 均为可选；后者配置后只承认来自指定代理地址的转发。
 
 ## 2. 方式一：Docker Compose（推荐长期运行）
 
@@ -89,7 +89,7 @@ Compose 默认不发布宿主机端口，已有反向代理按下面两种方式
 
 **A. 代理本身是容器，加入同一个 Compose 网络**
 
-把代理容器接入该项目的默认网络（`<项目名>_default`，项目名默认取 `docker-compose.yml` 所在目录名，可用 `docker compose ls` 查看），上游填 `http://skill-web:8080`。`SKILLS_TRUSTED_PROXIES` 填代理容器的固定 IP（推荐为代理设置静态 IP 或专用子网），或只包含受控代理的 CIDR。除非网络内每个对端都由你控制，否则不要信任整个共享网段。
+把代理容器接入该项目的默认网络（`<项目名>_default`，项目名默认取 `docker-compose.yml` 所在目录名，可用 `docker compose ls` 查看），上游填 `http://skill-web:8080`。`SKILLS_TRUSTED_PROXIES` 可选；如果网络内还有不受控的容器，建议填代理容器的固定 IP（或只包含受控代理的 CIDR），设置后只承认这些来源的转发头。
 
 **B. 代理装在宿主机上**
 
@@ -100,7 +100,7 @@ Compose 默认不发布宿主机端口，已有反向代理按下面两种方式
       - "127.0.0.1:8080:8080"
 ```
 
-宿主机代理转发到 `http://127.0.0.1:8080`。此时容器看到的代理对端地址是 Compose 网络网关（不是 `127.0.0.1`），用下面的命令查出后填入 `SKILLS_TRUSTED_PROXIES`：
+宿主机代理转发到 `http://127.0.0.1:8080`。`SKILLS_TRUSTED_PROXIES` 可选；想启用来源校验时，填容器实际看到的代理对端地址——Compose 网络网关（不是 `127.0.0.1`），用下面的命令查出：
 
 ```sh
 docker network inspect <项目名>_default --format '{{(index .IPAM.Config 0).Gateway}}'
@@ -120,7 +120,7 @@ docker network inspect <项目名>_default --format '{{(index .IPAM.Config 0).Ga
 | 会话有效期 `SKILLS_SESSION_TTL` | `12h` | Go duration 格式 |
 | 运行用户 / 健康检查 | `65532:65532` / `/app/skill-web -healthcheck` | 镜像内置，无需传参 |
 
-除去必须的命名卷和端口映射，真正要自己填的环境变量只有 3 个：**管理员密码、`SKILLS_PUBLIC_BASE_URL`、`SKILLS_TRUSTED_PROXIES`**。
+除去必须的命名卷和端口映射，真正必填的环境变量只有 1 个：**管理员密码**。`SKILLS_PUBLIC_BASE_URL` 与 `SKILLS_TRUSTED_PROXIES` 默认留空即可运行，作用见 3.1。
 
 ### 3.1 最简命令（先跑通）
 
@@ -131,20 +131,20 @@ docker run -d --name skill-vault --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v skill-data:/data \
   -e SKILLS_ACCESS_PASSWORD='换成你的强密码' \
-  -e SKILLS_PUBLIC_BASE_URL='https://skills.example.com' \
-  -e SKILLS_TRUSTED_PROXIES='172.17.0.1/32' \
-  ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
+  ghcr.io/jingyuan9527/private-skill-hub:v0.2.1
 ```
 
-- `-p 127.0.0.1:8080:8080` 只发布到宿主机回环地址，供宿主机反向代理转发。不要写成 `-p 8080:8080`，那会监听所有网卡。
+- `-p 127.0.0.1:8080:8080` 只发布到宿主机回环地址，供宿主机反向代理转发。不要写成 `-p 8080:8080`，那会监听所有网卡；默认不校验转发来源，端口暴露面就是访问边界。
+- 反向代理必须设置 `X-Forwarded-Proto: https`，否则应用返回 403“必须通过 HTTPS 入口访问”。这是默认模式下唯一强制的请求头。
 - `SKILLS_ACCESS_PASSWORD` 的值会出现在 `docker inspect` 和进程环境中，适合先跑通；长期运行请用 3.2 的密码文件方式。
-- `SKILLS_TRUSTED_PROXIES` 填容器实际看到的反向代理对端地址。宿主机代理经 `127.0.0.1:8080` 转发且使用默认 Docker 网桥时，通常是网桥网关 `172.17.0.1/32`，用下面的命令确认：
+- 可选 `SKILLS_TRUSTED_PROXIES`：填容器实际看到的反向代理对端地址，填写后只接受这些来源的转发，其他直连返回 403“仅接受受信任反向代理转发”。宿主机代理经 `127.0.0.1:8080` 转发且使用默认 Docker 网桥时，通常是网桥网关 `172.17.0.1/32`，用下面的命令确认：
 
   ```sh
   docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'
   ```
 
-  容器改用自定义网络（`--network`）时填该网络的网关；代理本身也是同网络容器时，填代理容器的固定 IP 或受控 CIDR。通过代理访问返回 403“仅接受受信任反向代理转发”时，先检查这个值。
+  容器改用自定义网络（`--network`）时填该网络的网关；代理本身也是同网络容器时，填代理容器的固定 IP 或受控 CIDR。
+- 可选 `SKILLS_PUBLIC_BASE_URL`：设置后固定分享链接与安装清单中的对外 HTTPS 源（例如 `https://skills.example.com`）；不填时按反向代理传入的 `Host` 与 `X-Forwarded-Proto` 推导。
 - 服务器目录导入：追加 `-v /srv/skill-imports:/srv/skill-imports:ro` 即可，默认导入根目录已是 `/srv/skill-imports`；想改容器内路径再加 `-e SKILLS_IMPORT_ROOT=/新路径`。
 - 其余默认值按需覆盖，例如 `-e SKILLS_SESSION_TTL=24h`、`-e SKILLS_IMPORT_MAX_FILE_BYTES=20971520`。
 - 数据卷 `skill-data` 首次挂载时会继承镜像内 `/data` 的属主 `65532:65532`；若改用宿主机目录绑定挂载，先 `chown 65532:65532 <目录>`。
@@ -164,15 +164,13 @@ docker run -d --name skill-vault \
   -p 127.0.0.1:8080:8080 \
   -v skill-data:/data \
   -v /etc/skill-hub/access-password:/run/secrets/skills_access_password:ro \
-  -e SKILLS_PUBLIC_BASE_URL='https://skills.example.com' \
-  -e SKILLS_TRUSTED_PROXIES='172.17.0.1/32' \
-  ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
+  ghcr.io/jingyuan9527/private-skill-hub:v0.2.1
 ```
 
 - 密码文件按 1.1 准备；挂载到默认路径 `/run/secrets/skills_access_password` 即可，无需再传 `-e SKILLS_ACCESS_PASSWORD_FILE`；换宿主机路径只改 `-v` 左侧。
 - 只读根文件系统下 `/tmp` 需要可写（应用导入、备份上传会使用临时文件），`--tmpfs /tmp:...` 那行不要删。
 - 需要服务器目录导入时追加 `-v /srv/skill-imports:/srv/skill-imports:ro`，默认导入根目录已内置。
-- 端口映射、可信代理地址与数据卷说明同 3.1。
+- 端口映射、可选变量与数据卷说明同 3.1；需要限制转发来源或固定公开域名时，再追加 `-e SKILLS_TRUSTED_PROXIES=...` 或 `-e SKILLS_PUBLIC_BASE_URL=...`。
 
 ### 3.3 常用运维命令
 
@@ -187,8 +185,8 @@ docker restart skill-vault
 
 反向代理负责终止 TLS、保留原始 Host，并把请求转发到应用（宿主机代理转发到 `127.0.0.1:8080`；Compose 网络内的代理转发到 `http://skill-web:8080`）。必须：
 
-- 设置 `X-Forwarded-Proto: https`。非本地 HTTP 模式下，来自可信代理但缺少该头（或值不是 `https`）的请求一律返回 403。
-- 设置 `X-Forwarded-For`。应用在可信代理后按它识别真实客户端 IP（用于登录限速）。
+- 设置 `X-Forwarded-Proto: https`。非本地 HTTP 模式下，除容器内回环健康检查外，缺少该头（或值不是 `https`）的请求一律返回 403。
+- 设置 `X-Forwarded-For`。应用按它识别真实客户端 IP（用于登录限速）。未设置 `SKILLS_TRUSTED_PROXIES` 时所有来源的该头都会被采信；设置后只采信来自可信代理的请求。
 - 放宽请求体上限。应用导入接口单次请求上限 64 MiB、页面恢复备份上限 512 MiB + 1 MiB；Nginx 默认 `client_max_body_size 1m` 会导致导入和恢复返回 413。至少按导入上限放大，需要在页面恢复大备份时至少 `513m`（示例取 `520m`）。
 
 Nginx 示例：
@@ -223,7 +221,7 @@ server {
    docker inspect --format '{{json .State.Health}}' <容器名>
    ```
 
-   期望 `"Status":"healthy"`。镜像内置健康检查会执行 `/app/skill-web -healthcheck` 探测容器内回环地址的 `/healthz`；容器内部回环探测是唯一允许绕过可信代理限制的路径。
+   期望 `"Status":"healthy"`。镜像内置健康检查会执行 `/app/skill-web -healthcheck` 探测容器内回环地址的 `/healthz`；容器内部回环探测不受 HTTPS 入口校验限制。
 
 2. 通过反向代理确认服务可用：
 
@@ -238,7 +236,7 @@ server {
    curl -i http://127.0.0.1:8080/healthz
    ```
 
-   期望 403：返回“仅接受受信任反向代理转发”说明 `SKILLS_TRUSTED_PROXIES` 与容器看到的对端地址不匹配；返回“必须通过 HTTPS 入口访问”说明代理没有传 `X-Forwarded-Proto: https`。
+   期望 403：未带 `X-Forwarded-Proto` 时返回“必须通过 HTTPS 入口访问”；设置了 `SKILLS_TRUSTED_PROXIES` 且对端不匹配时返回“仅接受受信任反向代理转发”。
 
 4. 浏览器打开 `https://skills.example.com/`，输入管理员密码登录，进入 `/app` 管理台。
 

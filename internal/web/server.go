@@ -227,7 +227,7 @@ func (s *Server) clientKey(r *http.Request) string {
 		return host
 	}
 	remote = remote.Unmap()
-	if s.trustedProxy(remote) {
+	if len(s.config.TrustedProxies) == 0 || s.trustedProxy(remote) {
 		forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
 		if forwarded != "" {
 			parts := strings.Split(forwarded, ",")
@@ -1807,13 +1807,13 @@ func (s *Server) expiredSessionCookie() *http.Cookie {
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.config.LocalHTTP {
-			trusted := s.trustedPeer(r.RemoteAddr)
-			if !trusted && !(r.URL.Path == "/healthz" && isLoopbackPeer(r.RemoteAddr)) {
+			trusted := s.trustsForwardedHeaders(r.RemoteAddr)
+			healthProbe := r.URL.Path == "/healthz" && isLoopbackPeer(r.RemoteAddr)
+			if !trusted && !healthProbe {
 				http.Error(w, "仅接受受信任反向代理转发", http.StatusForbidden)
 				return
 			}
-			forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-			if trusted && forwarded != "https" {
+			if !healthProbe && strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")) != "https" {
 				http.Error(w, "必须通过 HTTPS 入口访问", http.StatusForbidden)
 				return
 			}
@@ -1838,6 +1838,13 @@ func isLoopbackPeer(remoteAddress string) bool {
 	}
 	remote, err := netip.ParseAddr(host)
 	return err == nil && remote.Unmap().IsLoopback()
+}
+
+// trustsForwardedHeaders reports whether X-Forwarded-* headers from the peer
+// may be honored. Without configured proxies every peer is trusted; the
+// operator is then expected to expose the port only to the reverse proxy.
+func (s *Server) trustsForwardedHeaders(remoteAddress string) bool {
+	return len(s.config.TrustedProxies) == 0 || s.trustedPeer(remoteAddress)
 }
 
 func (s *Server) trustedPeer(remoteAddress string) bool {

@@ -498,18 +498,22 @@ func TestStartupRejectsMissingAccessPassword(t *testing.T) {
 	}
 }
 
-func TestProductionRequiresHTTPSAndTrustedProxy(t *testing.T) {
-	for _, environment := range [][]string{
-		{"SKILLS_TRUSTED_PROXIES=127.0.0.1"},
-		{"SKILLS_PUBLIC_BASE_URL=https://skills.example.test"},
-	} {
-		exited := startApplicationWithEnvironment(t, environment)
-		if exited == nil {
-			t.Fatalf("application served with incomplete production configuration: %v", environment)
-		}
-		if *exited == nil {
-			t.Fatalf("application exited successfully with incomplete production configuration: %v", environment)
-		}
+func TestProductionStartsWithOnlyPasswordAndRequiresHTTPSHeader(t *testing.T) {
+	app := launchApplicationWithEnvironment(t, nil)
+	plain := getWithHeaders(t, app.baseURL+"/login", nil)
+	_ = plain.Body.Close()
+	if plain.StatusCode != http.StatusForbidden {
+		t.Fatalf("production request without X-Forwarded-Proto status = %d, want 403", plain.StatusCode)
+	}
+	https := getWithHeaders(t, app.baseURL+"/login", map[string]string{"X-Forwarded-Proto": "https"})
+	_ = https.Body.Close()
+	if https.StatusCode != http.StatusOK {
+		t.Fatalf("HTTPS production request status = %d, want 200", https.StatusCode)
+	}
+	health := getWithHeaders(t, app.baseURL+"/healthz", nil)
+	_ = health.Body.Close()
+	if health.StatusCode != http.StatusOK {
+		t.Fatalf("loopback health probe status = %d, want 200", health.StatusCode)
 	}
 }
 
@@ -709,37 +713,6 @@ func getWithHeaders(t *testing.T, target string, headers map[string]string) *htt
 		t.Fatalf("GET %s: %v", target, err)
 	}
 	return response
-}
-
-func startApplicationWithEnvironment(t *testing.T, extra []string) *error {
-	t.Helper()
-	app := buildApplication(t)
-	address := unusedAddress(t)
-	cmd := exec.Command(app)
-	cmd.Dir = t.TempDir()
-	cmd.Env = environmentWithout(os.Environ(), "SKILLS_ACCESS_PASSWORD", "SKILLS_PUBLIC_BASE_URL", "SKILLS_TRUSTED_PROXIES", "SKILLS_LOCAL_HTTP")
-	cmd.Env = append(cmd.Env,
-		"SKILLS_LISTEN_ADDR="+address,
-		"SKILLS_DATA_DIR="+filepath.Join(t.TempDir(), "data"),
-		"SKILLS_ACCESS_PASSWORD="+testAccessPassword,
-	)
-	cmd.Env = append(cmd.Env, extra...)
-	var output bytes.Buffer
-	cmd.Stdout = &output
-	cmd.Stderr = &output
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start application: %v", err)
-	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-	select {
-	case err := <-exited:
-		return &err
-	case <-time.After(3 * time.Second):
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil
-	}
 }
 
 func buildApplication(t *testing.T) string {

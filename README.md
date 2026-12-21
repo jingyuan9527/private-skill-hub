@@ -22,14 +22,14 @@ go run ./cmd/skill-web
 
 打开 <http://127.0.0.1:18080/>，用设置的密码登录，进入 `/app` 管理台。
 
-> 本地 HTTP 模式仅用于本机验收。生产部署必须使用 HTTPS 反向代理、可信代理地址与密码文件，见下文。
+> 本地 HTTP 模式仅用于本机验收。生产部署使用 HTTPS 反向代理与管理员密码文件；反向代理地址等可选加固变量见下文。
 
 ## 生产部署（Docker Compose / docker run）
 
 镜像发布在公开 GHCR：
 
 ```text
-ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
+ghcr.io/jingyuan9527/private-skill-hub:v0.2.1
 ```
 
 完整步骤、反向代理要求、升级与回退见 [docs/deployment.md](docs/deployment.md)。长期运行推荐 `docker-compose.yml`（默认带全套容器加固）；只想一条命令跑起来用下面的 `docker run` 最简版。
@@ -57,31 +57,31 @@ docker compose --env-file /etc/skill-hub/skill-hub.env up -d
 
 | 变量 | 说明 |
 | --- | --- |
-| `SKILLS_IMAGE` | 发布标签或不可变 digest，例如 `ghcr.io/jingyuan9527/private-skill-hub:v0.2.0` |
-| `SKILLS_PUBLIC_BASE_URL` | 对外 HTTPS 源，例如 `https://skills.example.com` |
-| `SKILLS_TRUSTED_PROXIES` | 反向代理 IP 或 CIDR，填容器实际看到的代理对端地址；只信任真实代理地址 |
+| `SKILLS_IMAGE` | 发布标签或不可变 digest，例如 `ghcr.io/jingyuan9527/private-skill-hub:v0.2.1` |
 | `SKILLS_ACCESS_PASSWORD_HOST_FILE` | 管理员密码文件的宿主机路径 |
+| `SKILLS_PUBLIC_BASE_URL` | 可选：对外 HTTPS 源，例如 `https://skills.example.com`；不填时按反向代理传入的 Host 与 `X-Forwarded-Proto` 生成分享链接 |
+| `SKILLS_TRUSTED_PROXIES` | 可选：反向代理 IP 或 CIDR；填写后只信任这些来源的转发头，不填时不校验转发来源（须确保端口只暴露给反向代理） |
 | `SKILLS_IMPORT_ROOT` | 容器内只读挂载的本地导入根目录，默认 `/srv/skill-imports` |
 | `SKILLS_IMPORT_MAX_FILE_BYTES` / `SKILLS_IMPORT_MAX_TOTAL_BYTES` / `SKILLS_IMPORT_MAX_FILES` | 导入与 MCP 附件限制 |
 
-Compose 默认不发布宿主机端口，仅在 Compose 网络内 `expose: 8080`：代理容器接入同一网络时转发到 `http://skill-web:8080`；代理装在宿主机上时取消 `docker-compose.yml` 中 `ports` 两行注释（只绑定 `127.0.0.1:8080:8080`），并把 `SKILLS_TRUSTED_PROXIES` 设为该 Compose 网络的网关地址。
+Compose 默认不发布宿主机端口，仅在 Compose 网络内 `expose: 8080`：代理容器接入同一网络时转发到 `http://skill-web:8080`；代理装在宿主机上时取消 `docker-compose.yml` 中 `ports` 两行注释（只绑定 `127.0.0.1:8080:8080`）。`SKILLS_PUBLIC_BASE_URL` 与 `SKILLS_TRUSTED_PROXIES` 保持注释即可启动；需要固定对外域名或限制转发来源时再取消注释并填写。
 
 ### 方式二：docker run（最简）
 
-镜像已内置默认值：监听 `0.0.0.0:8080`、数据目录 `/data`、导入根目录 `/srv/skill-imports`、健康检查、非 root（UID/GID `65532`）。只需填 **密码、对外 HTTPS 地址、可信代理地址** 三个值：
+镜像已内置默认值：监听 `0.0.0.0:8080`、数据目录 `/data`、导入根目录 `/srv/skill-imports`、健康检查、非 root（UID/GID `65532`）。唯一必填的是管理员密码：
 
 ```sh
 docker volume create skill-data
 docker run -d --name skill-vault --restart unless-stopped \
   -p 127.0.0.1:8080:8080 -v skill-data:/data \
   -e SKILLS_ACCESS_PASSWORD='换成你的强密码' \
-  -e SKILLS_PUBLIC_BASE_URL='https://skills.example.com' \
-  -e SKILLS_TRUSTED_PROXIES='172.17.0.1/32' \
-  ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
+  ghcr.io/jingyuan9527/private-skill-hub:v0.2.1
 ```
 
+- `-p 127.0.0.1:8080:8080` 只发布回环地址，由宿主机 HTTPS 反向代理转发。反向代理必须设置 `X-Forwarded-Proto: https`，否则应用返回 403“必须通过 HTTPS 入口访问”。
 - `SKILLS_ACCESS_PASSWORD` 会出现在 `docker inspect` 中；长期运行请按方式一准备密码文件，改用 docs/deployment.md 中的加固版命令（挂到 `/run/secrets/skills_access_password` 即可，镜像已默认该路径）。
-- `SKILLS_TRUSTED_PROXIES` 示例值适用于宿主机代理经回环端口转发、使用默认 Docker 网桥的情况；用 `docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'` 确认后再填，代理在容器内或自定义网络时填实际代理 IP 或 CIDR。
+- 可选 `SKILLS_TRUSTED_PROXIES`：设置后只承认这些 IP/CIDR 转发的请求，其他来源返回 403。宿主机代理经 `127.0.0.1:8080` 转发且使用默认 Docker 网桥时通常是 `172.17.0.1/32`，用 `docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'` 确认；代理在 Compose 网络内时填代理容器 IP。
+- 可选 `SKILLS_PUBLIC_BASE_URL`：固定分享链接中的对外 HTTPS 源，例如 `https://skills.example.com`；不填时按请求的 Host 与 `X-Forwarded-Proto` 推导。
 - 会话时长、导入限制等其余变量都有内置默认值，按需加 `-e` 覆盖；需要“服务器目录导入”时追加 `-v /srv/skill-imports:/srv/skill-imports:ro` 即可，无需再设置 `SKILLS_IMPORT_ROOT`。
 
 Compose 默认开启只读根文件系统、`no-new-privileges`、丢弃全部 capabilities；最简 `docker run` 只保留镜像内置的非 root、监听、健康检查与 `/tmp`，需要同等加固时用 docs/deployment.md 的加固版命令。`docker run` 示例只绑定 `127.0.0.1:8080`，由已有的 HTTPS 反向代理终止 TLS 并转发给容器，健康端点为 `/healthz`。
@@ -190,14 +190,14 @@ scripts/                相邻镜像升级/回退与验证工具
 推送 `v*` 标签会触发 `.github/workflows/ci.yml` 的完整流水线：前端构建 → Go 测试 → `go vet` → 二进制构建 → 非 root/只读根文件系统镜像烟测 → 相邻版本镜像升级与回退验证 → 多架构镜像（`linux/amd64`, `linux/arm64`）推送到 GHCR 并生成 provenance 证明。
 
 ```sh
-git tag -a v0.2.0 -m 'Skill Vault v0.2.0'
-git push origin v0.2.0
+git tag -a v0.2.1 -m 'Skill Vault v0.2.1'
+git push origin v0.2.1
 ```
 
 发布产物：
 
 ```text
-ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
+ghcr.io/jingyuan9527/private-skill-hub:v0.2.1
 ghcr.io/jingyuan9527/private-skill-hub:sha-<full-commit>
 ```
 

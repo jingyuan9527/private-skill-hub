@@ -71,19 +71,8 @@ func Load() (Config, error) {
 	}
 
 	rawPublicURL := strings.TrimSpace(os.Getenv("SKILLS_PUBLIC_BASE_URL"))
-	if cfg.LocalHTTP {
-		if rawPublicURL != "" {
-			parsed, err := parsePublicURL(rawPublicURL, false)
-			if err != nil {
-				return Config{}, err
-			}
-			cfg.PublicBaseURL = parsed
-		}
-	} else {
-		if rawPublicURL == "" {
-			return Config{}, errors.New("SKILLS_PUBLIC_BASE_URL is required outside local HTTP mode")
-		}
-		parsed, err := parsePublicURL(rawPublicURL, true)
+	if rawPublicURL != "" {
+		parsed, err := parsePublicURL(rawPublicURL, !cfg.LocalHTTP)
 		if err != nil {
 			return Config{}, err
 		}
@@ -91,11 +80,7 @@ func Load() (Config, error) {
 	}
 
 	rawProxies := strings.TrimSpace(os.Getenv("SKILLS_TRUSTED_PROXIES"))
-	if rawProxies == "" {
-		if !cfg.LocalHTTP {
-			return Config{}, errors.New("SKILLS_TRUSTED_PROXIES is required outside local HTTP mode")
-		}
-	} else {
+	if rawProxies != "" {
 		proxies, err := parseTrustedProxies(rawProxies)
 		if err != nil {
 			return Config{}, err
