@@ -9,6 +9,9 @@ services:
       - ALL
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
+    # 反向代理在宿主机上时取消注释，只绑定回环地址；代理容器在 Compose 网络内时不需要。
+    # ports:
+    #   - "127.0.0.1:8080:8080"
     expose:
       - "8080"
     environment:
@@ -27,6 +30,7 @@ services:
 
 secrets:
   skills_access_password:
+    # 文件型 secret 是只读绑定挂载，保留宿主机属主和权限；容器以 UID/GID 65532 运行，密码文件必须对 65532 可读。
     file: ${SKILLS_ACCESS_PASSWORD_HOST_FILE:?Create a host password file outside the repository and set its path}
 
 volumes:

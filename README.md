@@ -24,7 +24,7 @@ go run ./cmd/skill-web
 
 > 本地 HTTP 模式仅用于本机验收。生产部署必须使用 HTTPS 反向代理、可信代理地址与密码文件，见下文。
 
-## 生产部署（Docker Compose）
+## 生产部署（Docker Compose / docker run）
 
 镜像发布在公开 GHCR：
 
@@ -32,15 +32,25 @@ go run ./cmd/skill-web
 ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
 ```
 
-完整步骤、反向代理要求、升级与回退见 [docs/deployment.md](docs/deployment.md)。最小流程：
+完整步骤、反向代理要求、升级与回退见 [docs/deployment.md](docs/deployment.md)。`docker-compose.yml` 与 `docker run` 两种方式使用同一镜像和环境变量，任选其一。
+
+先准备管理员密码文件（放在仓库外）。容器以 UID/GID `65532` 运行，而文件型 secret / 绑定挂载保留宿主机属主与权限，密码文件必须让 `65532` 可读（`root:root 0600` 会让容器启动失败）：
 
 ```sh
-# 1) 在仓库外准备管理员密码文件（仅运维用户可读）
-printf '%s\n' '<强密码>' > /etc/skill-hub/access-password
-chmod 600 /etc/skill-hub/access-password
+sudo install -d -m 0750 -o root -g 65532 /etc/skill-hub
+printf '%s\n' '<强密码>' | sudo tee /etc/skill-hub/access-password >/dev/null
+sudo chown root:65532 /etc/skill-hub/access-password
+sudo chmod 0640 /etc/skill-hub/access-password
+```
 
-# 2) 复制并编辑运维环境文件
+### 方式一：Docker Compose
+
+仓库根目录提供 `docker-compose.yml`。复制并编辑运维环境文件：
+
+```sh
 cp .env.example /etc/skill-hub/skill-hub.env
+# 编辑 /etc/skill-hub/skill-hub.env，替换所有示例值
+docker compose --env-file /etc/skill-hub/skill-hub.env up -d
 ```
 
 `.env.example` 关键变量：
@@ -49,16 +59,35 @@ cp .env.example /etc/skill-hub/skill-hub.env
 | --- | --- |
 | `SKILLS_IMAGE` | 发布标签或不可变 digest，例如 `ghcr.io/jingyuan9527/private-skill-hub:v0.2.0` |
 | `SKILLS_PUBLIC_BASE_URL` | 对外 HTTPS 源，例如 `https://skills.example.com` |
-| `SKILLS_TRUSTED_PROXIES` | 反向代理 IP 或 CIDR；只信任真实代理地址 |
+| `SKILLS_TRUSTED_PROXIES` | 反向代理 IP 或 CIDR，填容器实际看到的代理对端地址；只信任真实代理地址 |
 | `SKILLS_ACCESS_PASSWORD_HOST_FILE` | 管理员密码文件的宿主机路径 |
 | `SKILLS_IMPORT_ROOT` | 容器内只读挂载的本地导入根目录 |
 | `SKILLS_IMPORT_MAX_FILE_BYTES` / `SKILLS_IMPORT_MAX_TOTAL_BYTES` / `SKILLS_IMPORT_MAX_FILES` | 导入与 MCP 附件限制 |
 
+Compose 默认不发布宿主机端口，仅在 Compose 网络内 `expose: 8080`：代理容器接入同一网络时转发到 `http://skill-web:8080`；代理装在宿主机上时取消 `docker-compose.yml` 中 `ports` 两行注释（只绑定 `127.0.0.1:8080:8080`），并把 `SKILLS_TRUSTED_PROXIES` 设为该 Compose 网络的网关地址。
+
+### 方式二：docker run
+
+与 `docker-compose.yml` 等价的独立命令：
+
 ```sh
-docker compose --env-file /etc/skill-hub/skill-hub.env up -d
+docker volume create skill-data
+docker run -d --name skill-vault \
+  --restart unless-stopped --read-only --security-opt no-new-privileges:true --cap-drop ALL \
+  --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+  -p 127.0.0.1:8080:8080 -v skill-data:/data \
+  -v /srv/skill-imports:/srv/skill-imports:ro \
+  -v /etc/skill-hub/access-password:/run/secrets/skills_access_password:ro \
+  -e SKILLS_ACCESS_PASSWORD_FILE=/run/secrets/skills_access_password \
+  -e SKILLS_PUBLIC_BASE_URL=https://skills.example.com \
+  -e SKILLS_TRUSTED_PROXIES=172.17.0.1/32 \
+  -e SKILLS_IMPORT_ROOT=/srv/skill-imports \
+  ghcr.io/jingyuan9527/private-skill-hub:v0.2.0
 ```
 
-应用只暴露容器内部端口 8080，不发布宿主机端口；容器以 UID/GID `65532` 运行、只读根文件系统、无 Linux capabilities。由已有的 HTTPS 反向代理终止 TLS 并转发到 Compose 服务，健康端点为 `/healthz`。
+`SKILLS_TRUSTED_PROXIES` 示例值按宿主机代理经回环端口转发的默认网桥网关给出，用 `docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'` 确认后再填，不要照抄。导入限制等其余变量与 Compose 相同。
+
+容器以 UID/GID `65532` 运行、只读根文件系统、无 Linux capabilities；Compose 默认不发布宿主机端口，`docker run` 示例只绑定 `127.0.0.1:8080`。由已有的 HTTPS 反向代理终止 TLS 并转发给容器，健康端点为 `/healthz`。
 
 ## 功能总览
 
