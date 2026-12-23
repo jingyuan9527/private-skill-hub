@@ -149,7 +149,6 @@ func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 <section class="story" aria-label="Skill Vault 私人知识工作台">
   <div class="brand"><span class="brand-mark" aria-hidden="true">S</span><div>Skill Vault<small>PRIVATE KNOWLEDGE WORKSPACE</small></div></div>
   <div class="copy">
-    <div class="kicker">YOUR PRIVATE, DISTILLED</div>
     <h1>把值得复用的能力，收进一座自己的图书馆。</h1>
     <p>分类、版本、分享与备份，都在一处清晰可见。你的 Skill 只保存在自己的部署里，始终由你掌控。</p>
     <div class="principles"><span class="principle">本地私有存储</span><span class="principle">完整历史快照</span><span class="principle">可撤销分享</span></div>
@@ -158,7 +157,6 @@ func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 </section>
 <main class="access">
   <section class="card" aria-labelledby="login-title">
-    <div class="eyebrow">SECURE ACCESS</div>
     <h2 id="login-title">回到你的工作台</h2>
     <p>输入管理员访问密码，继续管理你的私人 Skill 仓库。</p>
     <form method="post" action="/login">
