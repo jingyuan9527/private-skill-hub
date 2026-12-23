@@ -5,10 +5,10 @@
 镜像发布在公开 GHCR，无需登录即可拉取：
 
 ```text
-ghcr.io/jingyuan9527/private-skill-hub:v0.3.0
+ghcr.io/jingyuan9527/private-skill-hub:v0.3.1
 ```
 
-同时提供 `linux/amd64` 与 `linux/arm64`。生产环境请固定到发布标签或不可变 digest（`@sha256:...`），不要使用会浮动的 `latest`。
+同时提供 `linux/amd64` 与 `linux/arm64`。发布流水线会同步更新 `latest` 标签，方便快速跟进最新版；生产环境仍建议固定到发布标签或不可变 digest（`@sha256:...`），避免一次 `docker pull` 就跨版本升级。
 
 两种部署方式共用镜像内置默认值：监听 `0.0.0.0:8080`、数据目录 `/data`、导入根目录 `/srv/skill-imports`、密码文件默认路径 `/run/secrets/skills_access_password`、健康检查与非 root 用户 `65532:65532`。只有与环境相关的少数项需要按部署环境给出。
 
@@ -52,7 +52,7 @@ sudo chmod 0600 /etc/skill-hub/skill-hub.env
 
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
-| `SKILLS_IMAGE` | Compose 必填 | 发布标签或不可变 digest，例如 `ghcr.io/jingyuan9527/private-skill-hub:v0.3.0` |
+| `SKILLS_IMAGE` | Compose 必填 | 发布标签或不可变 digest，例如 `ghcr.io/jingyuan9527/private-skill-hub:v0.3.1` |
 | `SKILLS_PUBLIC_BASE_URL` | 否 | 对外 HTTPS 源，例如 `https://skills.example.com`；不得带路径、查询串或账号。不填时按反向代理传入的 Host 与 `X-Forwarded-Proto` 生成分享链接 |
 | `SKILLS_TRUSTED_PROXIES` | 否 | 反向代理 IP 或 CIDR（逗号分隔），填容器实际看到的代理对端地址；不填时不校验转发来源，填写后其他来源一律 403 |
 | `SKILLS_ACCESS_PASSWORD_HOST_FILE` | Compose 必填 | 宿主机管理员密码文件路径，如 `/etc/skill-hub/access-password` |
@@ -131,7 +131,7 @@ docker run -d --name skill-vault --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v skill-data:/data \
   -e SKILLS_ACCESS_PASSWORD='换成你的强密码' \
-  ghcr.io/jingyuan9527/private-skill-hub:v0.3.0
+  ghcr.io/jingyuan9527/private-skill-hub:v0.3.1
 ```
 
 - `-p 127.0.0.1:8080:8080` 只发布到宿主机回环地址，供宿主机反向代理转发。不要写成 `-p 8080:8080`，那会监听所有网卡；默认不校验转发来源，端口暴露面就是访问边界。
@@ -164,7 +164,7 @@ docker run -d --name skill-vault \
   -p 127.0.0.1:8080:8080 \
   -v skill-data:/data \
   -v /etc/skill-hub/access-password:/run/secrets/skills_access_password:ro \
-  ghcr.io/jingyuan9527/private-skill-hub:v0.3.0
+  ghcr.io/jingyuan9527/private-skill-hub:v0.3.1
 ```
 
 - 密码文件按 1.1 准备；挂载到默认路径 `/run/secrets/skills_access_password` 即可，无需再传 `-e SKILLS_ACCESS_PASSWORD_FILE`；换宿主机路径只改 `-v` 左侧。
@@ -253,7 +253,7 @@ docker compose --env-file /etc/skill-hub/skill-hub.env up -d
 **docker run：**拉取新镜像，删除旧容器（数据在命名卷中不受影响），用新镜像标签重新执行原来的命令（3.1 最简版或 3.2 加固版）：
 
 ```sh
-# 将 <tag> 替换为目标发布标签（当前最新为 v0.3.0）或不可变 digest
+# 将 <tag> 替换为目标发布标签（当前最新为 v0.3.1）或不可变 digest
 docker pull ghcr.io/jingyuan9527/private-skill-hub:<tag>
 docker rm -f skill-vault
 # 重新执行 docker run，仅替换最后的镜像标签

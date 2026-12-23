@@ -29,7 +29,7 @@ go run ./cmd/skill-web
 镜像发布在公开 GHCR：
 
 ```text
-ghcr.io/jingyuan9527/private-skill-hub:v0.3.0
+ghcr.io/jingyuan9527/private-skill-hub:v0.3.1
 ```
 
 完整步骤、反向代理要求、升级与回退见 [docs/deployment.md](docs/deployment.md)。长期运行推荐 `docker-compose.yml`（默认带全套容器加固）；只想一条命令跑起来用下面的 `docker run` 最简版。
@@ -57,7 +57,7 @@ docker compose --env-file /etc/skill-hub/skill-hub.env up -d
 
 | 变量 | 说明 |
 | --- | --- |
-| `SKILLS_IMAGE` | 发布标签或不可变 digest，例如 `ghcr.io/jingyuan9527/private-skill-hub:v0.3.0` |
+| `SKILLS_IMAGE` | 发布标签或不可变 digest，例如 `ghcr.io/jingyuan9527/private-skill-hub:v0.3.1` |
 | `SKILLS_ACCESS_PASSWORD_HOST_FILE` | 管理员密码文件的宿主机路径 |
 | `SKILLS_PUBLIC_BASE_URL` | 可选：对外 HTTPS 源，例如 `https://skills.example.com`；不填时按反向代理传入的 Host 与 `X-Forwarded-Proto` 生成分享链接 |
 | `SKILLS_TRUSTED_PROXIES` | 可选：反向代理 IP 或 CIDR；填写后只信任这些来源的转发头，不填时不校验转发来源（须确保端口只暴露给反向代理） |
@@ -75,7 +75,7 @@ docker volume create skill-data
 docker run -d --name skill-vault --restart unless-stopped \
   -p 127.0.0.1:8080:8080 -v skill-data:/data \
   -e SKILLS_ACCESS_PASSWORD='换成你的强密码' \
-  ghcr.io/jingyuan9527/private-skill-hub:v0.3.0
+  ghcr.io/jingyuan9527/private-skill-hub:v0.3.1
 ```
 
 - `-p 127.0.0.1:8080:8080` 只发布回环地址，由宿主机 HTTPS 反向代理转发。反向代理必须设置 `X-Forwarded-Proto: https`，否则应用返回 403“必须通过 HTTPS 入口访问”。
@@ -190,14 +190,15 @@ scripts/                相邻镜像升级/回退与验证工具
 推送 `v*` 标签会触发 `.github/workflows/ci.yml` 的完整流水线：前端构建 → Go 测试 → `go vet` → 二进制构建 → 非 root/只读根文件系统镜像烟测 → 相邻版本镜像升级与回退验证 → 多架构镜像（`linux/amd64`, `linux/arm64`）推送到 GHCR 并生成 provenance 证明。
 
 ```sh
-git tag -a v0.3.0 -m 'Skill Vault v0.3.0'
-git push origin v0.3.0
+git tag -a v0.3.2 -m 'Skill Vault v0.3.2'
+git push origin v0.3.2
 ```
 
 发布产物：
 
 ```text
-ghcr.io/jingyuan9527/private-skill-hub:v0.3.0
+ghcr.io/jingyuan9527/private-skill-hub:v0.3.2
+ghcr.io/jingyuan9527/private-skill-hub:latest
 ghcr.io/jingyuan9527/private-skill-hub:sha-<full-commit>
 ```
 
